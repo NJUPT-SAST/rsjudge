@@ -30,7 +30,7 @@ rsjudge-traits = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 
 [build-dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 rsjudge-utils.workspace = true
 tokio = { workspace = true, features = [
     "macros",

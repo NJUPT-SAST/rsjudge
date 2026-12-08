@@ -21,5 +21,5 @@ tokio = { workspace = true, features = [
 [dev-dependencies]
 # The log_if_error! macro expands to ::log::error! in the caller crate, so a
 # doctest that exercises the macro needs the logging facade for itself.
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 log.workspace = true
