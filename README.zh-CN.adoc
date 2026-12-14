@@ -47,7 +47,7 @@ xref:README.adoc[English]
     用于生成 `.deb` 与 `.rpm` 包的附加文件。
 
 
-image::https://github.com/NJUPT-SAST/rsjudge/raw/diagram/diagram.svg[目录结构可视化, link=https://mango-dune-07a8b7110.1.azurestaticapps.net/?repo=NJUPT-SAST%2Frsjudge, window=_blank]
+image::https://github.com/NJUPT-SAST/rsjudge/raw/diagram/diagram.svg[目录结构可视化]
 
 
 == 从源代码构建

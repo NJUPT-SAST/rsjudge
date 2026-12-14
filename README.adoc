@@ -45,7 +45,7 @@ The name “rsjudge” is a combination of “Rust” and “judge”. It is pro
     Files for generating `.deb` and `.rpm` package.
 
 
-image::https://github.com/NJUPT-SAST/rsjudge/raw/diagram/diagram.svg[Repository structure visualized, opts=inline, link=https://mango-dune-07a8b7110.1.azurestaticapps.net/?repo=NJUPT-SAST%2Frsjudge, window=_blank]
+image::https://github.com/NJUPT-SAST/rsjudge/raw/diagram/diagram.svg[Repository structure visualized, opts=inline]
 
 
 == Build from source
