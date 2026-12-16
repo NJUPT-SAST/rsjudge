@@ -1,8 +1,14 @@
+.agents/
 .devcontainer/
 .git/
 .github/
+.idea/
+.screenshots/
+.trae/
 .vscode/
+build/
 target/
+**/node_modules/
 Dockerfile
 *.adoc
 *.md
