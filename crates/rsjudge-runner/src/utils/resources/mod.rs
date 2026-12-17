@@ -112,10 +112,8 @@ impl WithResourceLimit for Command {
 ///
 /// A judge only lowers rlimits, which every process may do for its children.
 /// Register these hooks before the seccomp filter, so the `setrlimit` calls
-/// run while the child is still unconstrained; [`Tracer::spawn`] installs the
-/// filter last, as [`WithSeccomp`](crate::WithSeccomp) requires.
-///
-/// [`Tracer::spawn`]: crate::Tracer::spawn
+/// run while the child is still unconstrained; [`WithSeccomp`](crate::WithSeccomp)
+/// installs the Landlock ruleset and the seccomp filter last.
 pub fn register_resource_limit(cmd: &mut StdCommand, limit: &ResourceLimit) {
     if let Some(cpu_time_limit) = limit.cpu_time_limit() {
         // `RLIMIT_CPU` counts whole seconds, so a sub-second limit rounds up
