@@ -41,7 +41,11 @@ pub async fn judge(config: &Config, args: &JudgeArgs) -> anyhow::Result<()> {
     let problem = Problem::load(&args.problem)
         .with_context(|| format!("cannot load the problem at {}", args.problem.display()))?;
 
-    let pipeline = Pipeline::new(config.executors.clone(), config.seccomp.clone());
+    let pipeline = Pipeline::new(
+        config.executors.clone(),
+        config.seccomp.clone(),
+        config.landlock.clone(),
+    );
     let outcome = pipeline
         .judge_problem(&problem, &args.language, &source)
         .await?;
@@ -71,7 +75,11 @@ pub async fn run(config: &Config, args: &RunArgs) -> anyhow::Result<()> {
         None => None,
     };
 
-    let pipeline = Pipeline::new(config.executors.clone(), config.seccomp.clone());
+    let pipeline = Pipeline::new(
+        config.executors.clone(),
+        config.seccomp.clone(),
+        config.landlock.clone(),
+    );
     let outcome = pipeline
         .run(RunRequest {
             language: args.language.clone(),
@@ -104,7 +112,6 @@ fn print(outcome: &CaseOutcome, json: bool) -> anyhow::Result<()> {
 
     if let Some(execution) = &outcome.execution {
         print_run(execution);
-        print_syscalls(execution);
         print_output(execution);
     }
 
@@ -200,38 +207,6 @@ fn print_run(execution: &ExecutionReport) {
         } else {
             ""
         }
-    );
-}
-
-/// Print the syscall counters of one run.
-#[allow(clippy::print_stdout)]
-fn print_syscalls(execution: &ExecutionReport) {
-    if execution.syscalls.is_empty() {
-        println!("syscalls: none traced");
-        return;
-    }
-
-    println!("syscalls:");
-    for syscall in &execution.syscalls {
-        let mut details = Vec::new();
-        if syscall.denied > 0 {
-            details.push(format!("{} denied", syscall.denied));
-        }
-        if syscall.killed > 0 {
-            details.push(format!("{} killed", syscall.killed));
-        }
-        let details = if details.is_empty() {
-            String::new()
-        } else {
-            format!(" ({})", details.join(", "))
-        };
-
-        println!("  {} {}{details}", syscall.name, syscall.count);
-    }
-    println!(
-        "denied calls: {}, killed calls: {}",
-        execution.denied_calls(),
-        execution.killed_calls()
     );
 }
 

@@ -1,25 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! One supervised execution of a compiled program.
+//! One execution of a compiled program under the sandbox.
 
 use std::fs::File;
+use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
-use std::process::{Command as StdCommand, Stdio};
+use std::process::{Command as StdCommand, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use nix::sys::signal::{Signal, killpg};
+use nix::sys::wait::WaitPidFlag;
+use nix::unistd::Pid;
 use rsjudge_runner::utils::resources::register_resource_limit;
-use rsjudge_runner::{SeccompConfig, SupervisedExit, Tracer};
+use rsjudge_runner::utils::resources::rusage::{ResourceUsage, wait4};
+use rsjudge_runner::{CapSet, Handler, LandlockSandbox, SeccompConfig, SeccompFilter, WithSeccomp};
 use rsjudge_traits::resource::ResourceLimit;
 
 use crate::pipeline::error::PipelineError;
-use crate::pipeline::report::SyscallCount;
 
-/// How long the supervisor keeps polling for the exit of a killed child
+/// How long the wait keeps polling for the exit of a killed child
 /// before it gives up on the process group it no longer controls.
 const KILL_GRACE: Duration = Duration::from_secs(5);
 
-/// How long the supervisor sleeps between non-blocking waits.
+/// How long the wait sleeps between non-blocking checks.
 const POLL_INTERVAL: Duration = Duration::from_millis(2);
 
 /// One execution of a program under the sandbox.
@@ -49,42 +53,49 @@ pub struct RunSpec {
     /// The seccomp profile to run under.
     pub seccomp: SeccompConfig,
 
+    /// The Landlock ruleset to install before the seccomp filter.
+    pub landlock: LandlockSandbox,
+
     /// The total elapsed-time limit of the run. `None` means unlimited.
     pub elapsed_limit: Option<Duration>,
+}
+
+/// The exit of a run and the resources it used.
+#[derive(Debug, Clone, Copy)]
+pub struct RunExit {
+    /// The exit status of the program.
+    pub status: ExitStatus,
+
+    /// The resources the program used, as `wait4` reported them.
+    pub usage: Option<ResourceUsage>,
 }
 
 /// What one execution produced.
 #[derive(Debug)]
 pub struct RunOutput {
     /// The exit status of the program and the resources it used.
-    pub exit: SupervisedExit,
+    pub exit: RunExit,
 
-    /// Whether the supervisor stopped the program at the elapsed-time limit.
+    /// Whether the wait stopped the program at the elapsed-time limit.
     pub timed_out: bool,
 
-    /// How long the run took, as the supervisor measured it.
+    /// How long the run took, as the wait measured it.
     pub elapsed: Duration,
-
-    /// What the supervisor did with each traced syscall.
-    pub syscalls: Vec<SyscallCount>,
 }
 
 /// Run `spec` to completion under the sandbox.
 ///
-/// The call blocks: the supervisor serves the ptrace events of the child on
-/// the thread that spawned it, so it must not run on an async executor
-/// thread. The caller moves it to a blocking task.
-///
-/// The child is polled with a non-blocking wait instead of a blocking one so
-/// the supervisor can enforce the elapsed-time limit on the same thread that
-/// owns the ptrace relationship.
+/// The child gets the Landlock ruleset and the seccomp filter installed in its
+/// `pre_exec` hook, starts in a process group of its own, and is waited for
+/// with `wait4` so its exit status and resource usage are reported together.
+/// The elapsed-time limit is enforced by killing the process group.
 ///
 /// # Errors
 ///
-/// Returns an error when the profile carries no file policy, when the child
-/// cannot be spawned, or when the supervisor fails to serve its events.
+/// Returns an error when the filter cannot be built, when the child cannot be
+/// spawned, or when waiting for it fails.
 pub fn run(spec: RunSpec) -> Result<RunOutput, PipelineError> {
-    let tracer = Tracer::new(&spec.seccomp)?.ok_or(PipelineError::NoFilePolicy)?;
+    let filter = SeccompFilter::from_config(&spec.seccomp, &CapSet::empty())?;
 
     let stdin = match &spec.stdin {
         Some(path) => Stdio::from(File::open(path)?),
@@ -98,33 +109,41 @@ pub fn run(spec: RunSpec) -> Result<RunOutput, PipelineError> {
         .stdout(Stdio::from(File::create(&spec.stdout)?))
         .stderr(Stdio::from(File::create(&spec.stderr)?));
 
-    // The rlimits go in before `spawn` registers the seccomp filter, so the
-    // `setrlimit` calls run while the child is still unconstrained.
-    register_resource_limit(&mut cmd, &spec.limits);
+    // A process group of its own lets the wait stop every process the
+    // submission leaves behind once the run ends.
+    cmd.process_group(0);
 
-    let mut child = tracer.spawn(&mut cmd)?;
+    // The rlimits go in before the sandbox hooks, so the `setrlimit` calls
+    // run while the child is still unconstrained.
+    register_resource_limit(&mut cmd, &spec.limits);
+    cmd.with_seccomp(Handler::with_landlock(filter, spec.landlock));
+
+    let child = cmd.spawn()?;
+    let pid = Pid::from_raw(
+        i32::try_from(child.id()).map_err(|_| PipelineError::Task("invalid child pid".into()))?,
+    );
     let start = Instant::now();
     let mut timed_out = false;
     let mut killed_at: Option<Instant> = None;
 
     let exit = loop {
-        match child.try_wait_with_usage()? {
-            Some(exit) => break exit,
+        match wait4(pid, Some(WaitPidFlag::WNOHANG))? {
+            Some((status, usage)) => {
+                break RunExit {
+                    status,
+                    usage: Some(usage),
+                };
+            }
             None => {
                 if let Some(limit) = spec.elapsed_limit
                     && !timed_out
                     && start.elapsed() >= limit
                 {
-                    // A refused kill means the group is already gone, so the
-                    // next wait reports the exit.
-                    let _ = child.kill();
+                    let _ = killpg(pid, Signal::SIGKILL);
                     timed_out = true;
                     killed_at = Some(Instant::now());
                 }
 
-                // The supervisor documents that a tracee which leaves the
-                // process group stops being served. Refuse to spin forever on
-                // a group that no longer answers.
                 if let Some(killed_at) = killed_at
                     && killed_at.elapsed() >= KILL_GRACE
                 {
@@ -139,22 +158,11 @@ pub fn run(spec: RunSpec) -> Result<RunOutput, PipelineError> {
     };
 
     let elapsed = start.elapsed();
-    let syscalls = child
-        .syscall_stats()
-        .iter()
-        .map(|(name, stat)| SyscallCount {
-            name: (*name).to_owned(),
-            count: stat.count,
-            denied: stat.denied,
-            killed: stat.killed,
-        })
-        .collect();
 
     Ok(RunOutput {
         exit,
         timed_out,
         elapsed,
-        syscalls,
     })
 }
 

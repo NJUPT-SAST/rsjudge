@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Landlock allow-list for the sandbox. Every path not granted for a phase is
+# denied in that phase. A directory covers its whole subtree; a file covers
+# only that file. The execution permissions of a language are derived from
+# `executors.toml` (the first word of each command plus its `allow_exec`), so
+# this file only lists the shared read-only system directories.
+
+[build]
+[[build.allow]]
+paths = ["/usr", "/lib", "/lib64", "/etc", "/opt"]
+access = ["read"]
+
+[run]
+[[run.allow]]
+paths = ["/usr", "/lib", "/lib64", "/etc", "/opt"]
+access = ["read"]

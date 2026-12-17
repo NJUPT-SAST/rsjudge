@@ -12,6 +12,7 @@ rust-version.workspace = true
 [dependencies]
 bytes = "1.12.2"
 futures = "0.3.34"
+nix = { version = "0.32.0", features = ["process", "signal"] }
 rsjudge-runner = { path = "../rsjudge-runner", version = "0.1.0" }
 rsjudge-test-cases-schema = { path = "../rsjudge-test-cases-schema", version = "0.1.0" }
 rsjudge-traits.workspace = true

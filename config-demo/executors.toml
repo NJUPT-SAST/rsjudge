@@ -4,7 +4,18 @@
 # Example $flags: "-O2 -std=c99"
 version = "$(gcc --version)"
 exec_type = "binary"
-compile = "gcc {...flags} -fmax-errors=10 -lm -Wall -o {out_file} {src_file}"
+src_extension = "c"
+
+[C.compile]
+command = "/usr/bin/gcc {...flags} -fmax-errors=10 -lm -Wall -o {out_file} {src_file}"
+allow_exec = [
+    "/usr/lib*/gcc/**/cc1",
+    "/usr/libexec/gcc/**/cc1",
+    "/usr/bin/as",
+    "/usr/bin/ld",
+    "/usr/lib*/gcc/**/collect2",
+    "/usr/libexec/gcc/**/collect2",
+]
 
 [C.options.O2]
 type = "bool"
@@ -25,7 +36,18 @@ C11 = "-std=c11"
 # Example $flags: "-O2 -std=c++14"
 version = "$(g++ --version | head -n1)"
 exec_type = "binary"
-compile = "g++ {...flags} -fmax-errors=10 -lm -Wall -o {out_file} {src_file}"
+src_extension = "cpp"
+
+["C++".compile]
+command = "/usr/bin/g++ {...flags} -fmax-errors=10 -lm -Wall -o {out_file} {src_file}"
+allow_exec = [
+    "/usr/lib*/gcc/**/cc1plus",
+    "/usr/libexec/gcc/**/cc1plus",
+    "/usr/bin/as",
+    "/usr/bin/ld",
+    "/usr/lib*/gcc/**/collect2",
+    "/usr/libexec/gcc/**/collect2",
+]
 
 ["C++".options.O2]
 type = "bool"
@@ -48,72 +70,146 @@ default = "C++17"
 ["C#"]
 # Only mono is supported now, .NET SDK is under development.
 exec_type = "byte_code"
+src_extension = "cs"
 version = "$(mono --version | head -n1)"
 out_rename = "Program.exe"
-compile = "mcs -o+ -out:{out_file} {src_file}"
-execute = "mono {out_file}"
+
+["C#".compile]
+command = "/usr/bin/mcs -o+ -out:{out_file} {src_file}"
+allow_exec = []
+
+["C#".execute]
+command = "/usr/bin/mono {out_file}"
+allow_exec = []
 
 [Dart]
 # Install Dart SDK as described in https://dart.dev/get-dart
 exec_type = "binary"
-compile = "dart compile exe -o {out_file} {src_file}"
+src_extension = "dart"
+
+[Dart.compile]
+command = "/usr/bin/dart compile exe -o {out_file} {src_file}"
+allow_exec = []
 
 [Go]
 exec_type = "binary"
+src_extension = "go"
 version = "$(go version)"
-compile = "go build -o {out_file} {src_file}"
+
+[Go.compile]
+command = "/usr/bin/go build -o {out_file} {src_file}"
+allow_exec = []
 
 [Java]
 exec_type = "byte_code"
 version = "$(java --version | head -n1)"
 src_rename = "Main.java"
 out_extension = "jar"
-compile = "javac -d {tmp_dir} Main.java && jar -cvfe {out_file} Main -C {tmp_dir} *"
-execute = "java -jar {out_file}"
+
+[Java.compile]
+command = "/usr/bin/javac -d {tmp_dir} Main.java && /usr/bin/jar -cvfe {out_file} Main -C {tmp_dir} *"
+allow_exec = []
+
+[Java.execute]
+command = "/usr/bin/java -jar {out_file}"
+allow_exec = ["/usr/lib/jvm/*/lib/jspawnhelper"]
 
 [JavaScript]
 exec_type = "source_code"
+src_extension = "js"
 version = "Node.js $(node -v)"
-check = "node -c {src_file}"
-execute = "node {src_file}"
+
+[JavaScript.check]
+command = "/usr/bin/node -c {src_file}"
+allow_exec = []
+
+[JavaScript.execute]
+command = "/usr/bin/node {src_file}"
+allow_exec = []
 
 [Kotlin]
 exec_type = "byte_code"
+src_extension = "kt"
 version = "$(kotlin -version)"
 out_extension = "jar"
-compile = "kotlinc -include-runtime -d {out_file} {src_file}"
-execute = "java -jar {out_file}"
+
+[Kotlin.compile]
+command = "/usr/bin/kotlinc -include-runtime -d {out_file} {src_file}"
+allow_exec = ["/usr/bin/java"]
+
+[Kotlin.execute]
+command = "/usr/bin/java -jar {out_file}"
+allow_exec = ["/usr/lib/jvm/*/lib/jspawnhelper"]
 
 [Python]
 # -S: do not import site
 # TODO: Use virtualenv to isolate the environment.
 exec_type = "source_code"
+src_extension = "py"
 version = "$(python3 -V)"
-check = "python3 -m py_compile {src_file}"
-execute = "python3 -I -S {src_file}"
+
+[Python.check]
+command = "/usr/bin/python3 -m py_compile {src_file}"
+allow_exec = []
+
+[Python.execute]
+command = "/usr/bin/python3 -I -S {src_file}"
+allow_exec = []
 
 [Ruby]
 exec_type = "source_code"
+src_extension = "rb"
 version = "$(ruby --version)"
-check = "ruby -c {src_file}"
-execute = "ruby {src_file}"
+
+[Ruby.check]
+command = "/usr/bin/ruby -c {src_file}"
+allow_exec = []
+
+[Ruby.execute]
+command = "/usr/bin/ruby {src_file}"
+allow_exec = []
 
 [Rust]
 exec_type = "binary"
+src_extension = "rs"
 version = "$(rustc --version)"
-compile = "rustc -O -o {out_file} {src_file}"
+
+[Rust.compile]
+command = "/usr/bin/rustc -O -o {out_file} {src_file}"
+allow_exec = [
+    "/usr/bin/cc",
+    "/usr/bin/ld",
+    "/usr/lib*/gcc/**/collect2",
+    "/usr/libexec/gcc/**/collect2",
+    "/usr/lib/rustlib/*/bin/rust-lld",
+]
 
 [TypeScript]
 exec_type = "byte_code"
+src_extension = "ts"
 version = "TypeScript $(tsc -v), Node.js $(node -v)"
-compile = "tsc {src_file} --outFile {out_file}"
-execute = "node {out_file}"
+
+[TypeScript.compile]
+command = "/usr/bin/tsc {src_file} --outFile {out_file}"
+allow_exec = ["/usr/bin/node"]
+
+[TypeScript.execute]
+command = "/usr/bin/node {out_file}"
+allow_exec = []
 
 [Swift]
 exec_type = "binary"
-compile = "swiftc -o {out_file} {src_file}"
+src_extension = "swift"
+
+[Swift.compile]
+command = "/usr/bin/swiftc -o {out_file} {src_file}"
+allow_exec = []
 
 [Zig]
 exec_type = "binary"
+src_extension = "zig"
 version = "Zig $(zig version)"
-compile = "zig build-exe -femit-bin={out_file} {src_file}"
+
+[Zig.compile]
+command = "/usr/bin/zig build-exe -femit-bin={out_file} {src_file}"
+allow_exec = []

@@ -34,15 +34,6 @@ pub enum PipelineError {
     #[error("the run directory could not be prepared: {0}")]
     Io(#[from] std::io::Error),
 
-    /// The seccomp profile carries no file-access policy.
-    ///
-    /// The pipeline runs every submission under the ptrace supervisor, which
-    /// only exists when the profile asks for it.
-    #[error(
-        "the seccomp profile carries no file policy, so there is no supervisor to run the submission under"
-    )]
-    NoFilePolicy,
-
     /// The runner refused the sandbox or failed to spawn the child.
     #[error(transparent)]
     Runner(#[from] rsjudge_runner::Error),
