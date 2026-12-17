@@ -2,6 +2,8 @@
 
 //! Language representation from configuration file.
 
+use std::path::PathBuf;
+
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +19,10 @@ pub struct LanguageDef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     src_rename: Option<String>,
 
+    /// The extension of the default source file name `main.<extension>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    src_extension: Option<String>,
+
     /// The name the compiled artifact takes inside the run directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     out_rename: Option<String>,
@@ -30,6 +36,70 @@ pub struct LanguageDef {
     version: Option<String>,
 }
 
+/// A command of one language stage and the extra executables it may start.
+///
+/// `command` is a shell template whose first word of every command (including
+/// the commands joined with `&&`) must be an absolute path. `allow_exec` lists
+/// the executables the command implicitly runs — compiler helpers such as
+/// `cc1`, `as` or `ld` — as absolute paths, where `*` matches one path
+/// component. The main executable is derived from `command` and does not need
+/// to be repeated here.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandDef {
+    /// The command template.
+    pub command: String,
+
+    /// Extra executables the command may start.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_exec: Vec<PathBuf>,
+}
+
+impl CommandDef {
+    /// The command template.
+    #[must_use]
+    pub fn command(&self) -> &str {
+        &self.command
+    }
+
+    /// The extra executables the command may start.
+    #[must_use]
+    pub fn allow_exec(&self) -> &[PathBuf] {
+        &self.allow_exec
+    }
+
+    /// The absolute path of the first word of every command in the template.
+    ///
+    /// A template may join several commands with `&&`; each command's first
+    /// word must be an absolute path so the sandbox never depends on `PATH`.
+    /// Returns the first offending word on error.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when a command starts with a relative program name.
+    pub fn program_paths(&self) -> Result<Vec<PathBuf>, String> {
+        let mut programs = Vec::new();
+        for command in self.command.split("&&") {
+            let mut words = command.split_whitespace();
+            let Some(first) = words.next() else {
+                continue;
+            };
+            if first.starts_with('{') {
+                // A placeholder that expands to a command; checked after
+                // rendering by the pipeline.
+                continue;
+            }
+            if !first.starts_with('/') {
+                return Err(format!(
+                    "the command `{}` must start with an absolute path, found `{first}`",
+                    command.trim()
+                ));
+            }
+            programs.push(PathBuf::from(first));
+        }
+        Ok(programs)
+    }
+}
+
 /// Execution type of the language.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "exec_type")]
@@ -37,22 +107,22 @@ pub enum ExecType {
     /// The language is compiled to a binary, which can be executed directly.
     Binary {
         /// Compilation command for the language.
-        compile: String,
+        compile: CommandDef,
     },
     /// The language is compiled to an intermediate representation, which is
     /// then executed with another command.
     ByteCode {
         /// Compilation command for the language.
-        compile: String,
+        compile: CommandDef,
         /// Execution command for the intermediate representation.
-        execute: String,
+        execute: CommandDef,
     },
     /// The language is executed directly with a command.
     SourceCode {
         /// An optional command to check the syntax of the code.
-        check: Option<String>,
+        check: Option<CommandDef>,
         /// Execution command for the source code.
-        execute: String,
+        execute: CommandDef,
     },
 }
 
@@ -94,6 +164,12 @@ impl LanguageDef {
         self.src_rename.as_deref()
     }
 
+    /// The extension of the default source file name.
+    #[must_use]
+    pub fn src_extension(&self) -> Option<&str> {
+        self.src_extension.as_deref()
+    }
+
     /// The name the compiled artifact takes inside the run directory.
     #[must_use]
     pub fn out_rename(&self) -> Option<&str> {
@@ -126,7 +202,7 @@ impl ExecType {
     /// Returns `None` for [`SourceCode`](Self::SourceCode), which is executed
     /// directly.
     #[must_use]
-    pub fn compile(&self) -> Option<&str> {
+    pub fn compile(&self) -> Option<&CommandDef> {
         match self {
             Self::Binary { compile } | Self::ByteCode { compile, .. } => Some(compile),
             Self::SourceCode { .. } => None,
@@ -137,9 +213,9 @@ impl ExecType {
     ///
     /// Only [`SourceCode`](Self::SourceCode) languages define one.
     #[must_use]
-    pub fn check(&self) -> Option<&str> {
+    pub fn check(&self) -> Option<&CommandDef> {
         match self {
-            Self::SourceCode { check, .. } => check.as_deref(),
+            Self::SourceCode { check, .. } => check.as_ref(),
             _ => None,
         }
     }
@@ -149,7 +225,7 @@ impl ExecType {
     /// Returns `None` for [`Binary`](Self::Binary), which is executed
     /// directly.
     #[must_use]
-    pub fn execute(&self) -> Option<&str> {
+    pub fn execute(&self) -> Option<&CommandDef> {
         match self {
             Self::ByteCode { execute, .. } | Self::SourceCode { execute, .. } => Some(execute),
             Self::Binary { .. } => None,
@@ -213,16 +289,20 @@ mod tests {
     use indexmap::{IndexMap, indexmap};
     use toml::toml;
 
-    use super::{ConfigDef, ExecType, LanguageDef};
+    use super::{CommandDef, ConfigDef, ExecType, LanguageDef};
 
     #[test]
     fn test_language() {
         let c_def = LanguageDef {
             exec_type: ExecType::Binary {
-                compile: "gcc {...flags} -o {out_file} {src_file}".into(),
+                compile: CommandDef {
+                    command: "/usr/bin/gcc {...flags} -o {out_file} {src_file}".into(),
+                    allow_exec: Vec::new(),
+                },
             },
 
             src_rename: None,
+            src_extension: None,
             out_rename: None,
             out_extension: None,
 
@@ -265,7 +345,8 @@ mod tests {
             [C]
             message = "使用 $(gcc --version)。"
             exec_type = "binary"
-            compile = "gcc {...flags} -lm -Wall -o {out_file} {src_file}"
+            [C.compile]
+            command = "/usr/bin/gcc {...flags} -lm -Wall -o {out_file} {src_file}"
 
             [C.options.O2]
             type = "bool"
@@ -284,7 +365,8 @@ mod tests {
 
             ["C++"]
             exec_type = "binary"
-            compile = "g++ {...flags} -o {out_file} {src_file}"
+            ["C++".compile]
+            command = "/usr/bin/g++ {...flags} -o {out_file} {src_file}"
 
             ["C++".options.O2]
             type = "bool"
