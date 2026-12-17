@@ -12,6 +12,8 @@ description = "Command runner for rsjudge"
 
 [dependencies]
 capctl = "0.2.4"
+glob = "0.3.4"
+landlock = "0.4.8"
 libseccomp = { version = "0.4.0", features = ["const-syscall"] }
 log.workspace = true
 nix = { version = "0.32.0", features = [
@@ -39,6 +41,7 @@ uzers = "0.12.2"
 [dev-dependencies]
 anyhow = "1.0.105"
 serde_json = "1.0.157"
+toml = "1.2.3"
 
 [build-dependencies]
 rustversion = "1.0.23"

@@ -161,7 +161,7 @@ impl RunAs for Command {
 /// before the process is spawned:
 ///
 /// ```text
-/// run_as(user)  →  drop_bounding_caps()  →  with_resource_limit(...)  →  with_seccomp(filter)  →  spawn
+/// run_as(user)  →  drop_bounding_caps()  →  with_resource_limit(...)  →  with_seccomp(handler)  →  spawn
 /// ```
 ///
 /// Rationale:
@@ -177,10 +177,11 @@ impl RunAs for Command {
 /// - **`with_resource_limit` late**: the judge only *lowers* rlimits, which is
 ///   unprivileged; placing it just before seccomp keeps the resource
 ///   constraints applied as close to `execve` as possible.
-/// - **`with_seccomp` last**: load the filter right before `execve` so the
-///   trusted setup code above runs unconstrained, and the user program starts
-///   fully sandboxed. Loading seccomp also sets `PR_SET_NO_NEW_PRIVS`, which
-///   takes effect only after privilege manipulation has completed.
+/// - **`with_seccomp` last**: install the Landlock ruleset and load the filter
+///   right before `execve` so the trusted setup code above runs unconstrained,
+///   and the user program starts fully sandboxed. Both set
+///   `PR_SET_NO_NEW_PRIVS`, which takes effect only after privilege
+///   manipulation has completed.
 pub trait WithSeccomp {
     /// Install the sandbox described by `handler` in the child before `exec`.
     ///
@@ -188,12 +189,9 @@ pub trait WithSeccomp {
     /// [`WithResourceLimit`](crate::utils::resources::WithResourceLimit)
     /// and [`RunAs::run_as`].
     ///
-    /// The handler installs the filter without a supervisor, so it cannot
-    /// carry a file-access policy:
-    /// [`crate::SeccompFilter::from_config`] refuses one,
-    /// and a profile that needs the policy runs through
-    /// [`Tracer::spawn`](crate::Tracer::spawn), which attaches the child to its
-    /// supervisor and registers its own sandbox hook.
+    /// The handler installs the seccomp filter and, when the profile carries a
+    /// file-access policy, the Landlock ruleset before it. Both run in this
+    /// hook, after every privilege and limit setup step.
     fn with_seccomp(&mut self, handler: Handler) -> &mut Self;
 }
 

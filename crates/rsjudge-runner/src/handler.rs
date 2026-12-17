@@ -2,67 +2,68 @@
 
 //! Sandbox installation in the forked child.
 //!
-//! A child whose profile carries a file-access policy attaches itself to its
-//! supervisor ([`Tracer`](crate::Tracer)) **before** installing the filter:
-//! the seccomp filter routes the path-taking syscalls through
-//! `SCMP_ACT_TRACE`, and the kernel only delivers those stops while the
-//! process has a tracer. `ptrace(PTRACE_TRACEME)` performs the attachment from
-//! the child, which is what the runner can do here — the fork has yet to hand
-//! the parent a process id, and `Command::spawn` returns only once the child
-//! has exec'd.
+//! A child installs its sandbox through `pre_exec` hooks, in a fixed order:
+//! the Landlock ruleset first, then the seccomp filter. Landlock's
+//! `landlock_restrict_self` is loaded before the filter so the syscalls it
+//! needs are not yet constrained, and the filter goes on last because once it
+//! is loaded it constrains every later syscall, including `execve`.
 //!
-//! The supervisor is the thread that called `Command::spawn`:
-//! `PTRACE_TRACEME` names the parent thread as the tracer, and the waits that
-//! serve the stops must come from that same thread.
+//! Both steps only make async-signal-safe syscalls, so they may run after
+//! `fork`.
 
 use std::io;
 use std::os::unix::process::CommandExt as _;
 use std::process::Command as StdCommand;
 
-use nix::sys::ptrace;
-
 use crate::config::SeccompFilter;
+use crate::landlock::LandlockSandbox;
 
 /// The sandbox a child installs for itself before `exec`.
 pub struct Handler {
-    /// The filter to install.
-    filter: SeccompFilter,
+    /// The seccomp filter to install, when the profile carries one.
+    filter: Option<SeccompFilter>,
 
-    /// Whether the child attaches itself to a supervising tracer before
-    /// installing the filter.
-    attaches: bool,
+    /// The Landlock ruleset to install before the filter.
+    landlock: Option<LandlockSandbox>,
 }
 
 impl Handler {
     /// A sandbox that installs `filter` on its own.
-    ///
-    /// `filter` must come from [`SeccompFilter::from_config`], which refuses a
-    /// profile that carries a file-access policy: those filters route syscalls
-    /// through `SCMP_ACT_TRACE`, and the kernel fails every traced syscall of a
-    /// process that has no tracer. Build such a profile with
-    /// [`Tracer::new`](crate::Tracer::new) instead, which attaches the child to
-    /// its supervisor before installing the filter.
     pub fn seccomp(filter: SeccompFilter) -> Self {
         Self {
-            filter,
-            attaches: false,
+            filter: Some(filter),
+            landlock: None,
         }
     }
 
-    /// A sandbox whose filter the supervisor is attached to first.
-    pub(crate) fn supervised(filter: SeccompFilter) -> Self {
+    /// A sandbox that installs `landlock` and then `filter`.
+    ///
+    /// The Landlock ruleset is applied first, then the seccomp filter, so the
+    /// child starts `execve` under both.
+    pub fn with_landlock(filter: SeccompFilter, landlock: LandlockSandbox) -> Self {
         Self {
-            filter,
-            attaches: true,
+            filter: Some(filter),
+            landlock: Some(landlock),
+        }
+    }
+
+    /// A sandbox that installs only the Landlock ruleset.
+    ///
+    /// Used for the compile step, which runs the toolchain rather than the
+    /// judged program and therefore does not get the program seccomp profile.
+    pub fn landlock_only(landlock: LandlockSandbox) -> Self {
+        Self {
+            filter: None,
+            landlock: Some(landlock),
         }
     }
 
     /// Register the sandbox as a `pre_exec` hook on `cmd`.
-    pub(crate) fn register(cmd: &mut StdCommand, handler: Self) {
+    pub(crate) fn register(cmd: &mut StdCommand, mut handler: Self) {
         let install = move || -> io::Result<()> { handler.install() };
 
         // SAFETY: `Handler::install` performs only async-signal-safe
-        // syscalls: `ptrace`, `prctl` and `seccomp`.
+        // syscalls: the Landlock syscalls, `prctl` and `seccomp`.
         unsafe { cmd.pre_exec(install) };
     }
 
@@ -70,16 +71,18 @@ impl Handler {
     ///
     /// # Errors
     ///
-    /// Returns an `io::Error` when the attachment fails, and propagates any
-    /// error the filter installation raises. Either leaves the child without
-    /// a sandbox, so the failing hook stops the child before `exec`.
-    fn install(&self) -> io::Result<()> {
-        if self.attaches {
-            // Attaching before the filter is installed gives the supervisor
-            // every stop the filter produces, from the first one on.
-            ptrace::traceme().map_err(io::Error::from)?;
+    /// Propagates any error the Landlock or filter installation raises. Either
+    /// leaves the child without a sandbox, so the failing hook stops the child
+    /// before `exec`.
+    fn install(&mut self) -> io::Result<()> {
+        if let Some(landlock) = &mut self.landlock {
+            landlock.install()?;
         }
 
-        self.filter.load()
+        if let Some(filter) = &self.filter {
+            filter.load()?;
+        }
+
+        Ok(())
     }
 }
