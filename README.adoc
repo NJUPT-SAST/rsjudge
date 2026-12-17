@@ -155,7 +155,8 @@ The `.deb` package will be generated in `target/debian`.
 == Run a submission or judge a problem (preview)
 
 The `run` command compiles one submission and runs it once under the seccomp
-profile and the ptrace supervisor of `config-demo/seccomp.toml`:
+profile of `config-demo/seccomp.toml` and the Landlock policy of
+`config-demo/landlock.toml`:
 
 [,bash]
 ----
@@ -170,19 +171,12 @@ cargo run --no-default-features -- \
 setting it to `0` leaves that limit unbounded.
 
 The report lists the compile result, the exit status, the total elapsed
-time and the CPU time, the peak resident set size, and the file-access
-syscalls the supervisor served, including the calls the policy denied or
-killed:
+time and the CPU time, the peak resident set size, and the output:
 
 ----
 verdict: accepted
 compile: ok in 75 ms
 run: exit 0, elapsed 16 ms, cpu 1 ms, peak rss 2580 KiB
-syscalls:
-  access 1
-  newfstatat 3
-  openat 3
-denied calls: 0, killed calls: 0
 stdout:
 hello, world
 ----
@@ -263,14 +257,13 @@ This preview is still limited:
   missing runtime is reported as a configuration error;
 * the submission runs as the invoking user, because the three-user model and
   `run_as` are not wired in yet;
-* the syscall table covers the path-taking syscalls the supervisor stops on;
-  `read` and `write` take a descriptor and stay untraced;
-* a profile cannot constrain the arguments of a syscall the file policy
-  traces: libseccomp would drop the condition, so the filter refuses the
-  combination instead;
+* `landlock.toml` grants the shared read-only system directories, while the
+  executables a language may start are derived from `executors.toml`: the
+  absolute first word of each command plus its `allow_exec` patterns;
 * the run directory and the extracted problem archive live under the system
-  temporary directory, which the demo `filePolicy` allows; the per-run layout
-  of #548 replaces both and keeps the answers out of the submission's reach.
+  temporary directory, which the runner grants to the sandbox dynamically;
+  the per-run layout of #548 replaces both and keeps the answers out of the
+  submission's reach.
 
 == Licensing
 

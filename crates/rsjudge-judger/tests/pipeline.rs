@@ -12,7 +12,7 @@ use std::time::Duration;
 use rsjudge_judger::pipeline::{
     CaseOutcome, Pipeline, PipelineError, Problem, RunRequest, Verdict,
 };
-use rsjudge_runner::SeccompConfig;
+use rsjudge_runner::{Access, AllowRule, LandlockConfig, PhasePolicy, SeccompConfig};
 use rsjudge_traits::language::config::LanguageDef;
 use serde_json::json;
 use tempfile::TempDir;
@@ -55,46 +55,28 @@ fn fixture(name: &str) -> String {
 fn permissive_seccomp() -> SeccompConfig {
     serde_json::from_value(json!({
         "defaultAction": { "action": "SCMP_ACT_ALLOW" },
-        "filePolicy": {
-            "defaultAction": "allow",
-            "rules": [
-                {
-                    "paths": ["/"],
-                    "match": "prefix",
-                    "access": "any",
-                    "action": "allow",
-                },
-            ],
-        },
     }))
     .expect("invalid permissive profile")
 }
 
-fn denying_seccomp() -> SeccompConfig {
-    serde_json::from_value(json!({
-        "defaultAction": { "action": "SCMP_ACT_ALLOW" },
-        "filePolicy": {
-            "defaultAction": "allow",
-            "rules": [
-                {
-                    "paths": ["/etc/shadow"],
-                    "match": "exact",
-                    "action": "deny",
-                },
-                {
-                    "paths": ["/"],
-                    "match": "prefix",
-                    "access": "any",
-                    "action": "allow",
-                },
-            ],
-        },
-    }))
-    .expect("invalid denying profile")
+fn phase() -> PhasePolicy {
+    PhasePolicy {
+        allow: vec![AllowRule {
+            paths: vec!["/".into()],
+            access: vec![Access::Read],
+        }],
+    }
+}
+
+fn permissive_landlock() -> LandlockConfig {
+    LandlockConfig {
+        build: phase(),
+        run: phase(),
+    }
 }
 
 fn pipeline(seccomp: SeccompConfig) -> Pipeline {
-    Pipeline::new(executors(), seccomp).with_compile_timeout(COMPILE_TIMEOUT)
+    Pipeline::new(executors(), seccomp, permissive_landlock()).with_compile_timeout(COMPILE_TIMEOUT)
 }
 
 fn request(source: String) -> RunRequest {
@@ -143,28 +125,6 @@ async fn a_hello_world_compiles_runs_and_reports() {
         execution.elapsed_ms >= execution.cpu_time_ms,
         "the run spent less elapsed time than CPU time"
     );
-
-    // The supervisor only stops on the syscalls that name a path, so the
-    // loader's opens and the program's `fgets` show up while plain `read` and
-    // `write` calls — which take a descriptor, not a path — stay untraced.
-    let served = |names: &[&str]| {
-        execution
-            .syscalls
-            .iter()
-            .any(|syscall| names.contains(&syscall.name.as_str()) && syscall.count > 0)
-    };
-    assert!(
-        served(&["openat", "open"]),
-        "no open-family call: {:?}",
-        execution.syscalls
-    );
-    assert!(
-        served(&["newfstatat", "fstatat", "statx", "stat"]),
-        "no stat-family call: {:?}",
-        execution.syscalls
-    );
-    assert_eq!(execution.denied_calls(), 0);
-    assert_eq!(execution.killed_calls(), 0);
 }
 
 #[tokio::test]
@@ -220,17 +180,53 @@ async fn a_denied_path_fails_the_open() {
         return;
     }
 
-    let outcome = run(&pipeline(denying_seccomp()), fixture("denied.c")).await;
+    // A secret file outside every path the policy grants.
+    let secret_dir = TempDir::new().expect("failed to create the secret directory");
+    let secret = secret_dir.path().join("answer.txt");
+    std::fs::write(&secret, "secret\n").expect("failed to write the secret");
+    let source = format!(
+        r#"#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <unistd.h>
+
+int main(void) {{
+    int fd = open("{}", O_RDONLY);
+    if (fd >= 0) {{
+        printf("the policy let the open through\n");
+        close(fd);
+        return 0;
+    }}
+    printf("the policy failed the open: errno %d\n", errno);
+    return 42;
+}}
+"#,
+        secret.display()
+    );
+
+    let mut landlock = permissive_landlock();
+    // Only the system directories are readable; the secret directory is not.
+    landlock.run = PhasePolicy {
+        allow: vec![AllowRule {
+            paths: vec![
+                "/usr".into(),
+                "/lib".into(),
+                "/lib64".into(),
+                "/etc".into(),
+                "/opt".into(),
+            ],
+            access: vec![Access::Read],
+        }],
+    };
+    let pipeline = Pipeline::new(executors(), permissive_seccomp(), landlock)
+        .with_compile_timeout(COMPILE_TIMEOUT);
+
+    let outcome = run(&pipeline, source).await;
 
     assert_eq!(outcome.verdict, Verdict::RuntimeError);
 
     let execution = outcome.execution.expect("no execution report");
     assert_eq!(execution.exit_code, Some(42));
-    assert!(
-        execution.denied_calls() > 0,
-        "the policy denied nothing: {:?}",
-        execution.syscalls
-    );
     assert!(
         execution.stdout.contains("failed the open"),
         "the program did not see the denial: {}",
@@ -532,16 +528,22 @@ answer = "1.ans"
     let def: LanguageDef = toml::from_str(
         r#"
 exec_type = "byte_code"
-compile = "cp {src_file} {out_file}"
-execute = "sh {out_file}"
+src_extension = "txt"
 out_extension = "sh"
+
+[compile]
+command = "/usr/bin/cp {src_file} {out_file}"
+
+[execute]
+command = "/bin/sh {out_file}"
+allow_exec = ["/usr/bin/cat"]
 "#,
     )
     .expect("invalid language definition");
     executors.insert("ByteCodeTest".to_owned(), def);
 
     let problem = Problem::load(&archive).expect("failed to load the problem");
-    let pipeline = Pipeline::new(executors, permissive_seccomp());
+    let pipeline = Pipeline::new(executors, permissive_seccomp(), permissive_landlock());
     let outcome = pipeline
         .judge_problem(&problem, "ByteCodeTest", "cat\n")
         .await
@@ -590,14 +592,17 @@ answer = "1.ans"
     let def: LanguageDef = toml::from_str(
         r#"
 exec_type = "source_code"
-execute = "rsjudge-missing-runtime-xyz {src_file}"
+src_extension = "txt"
+
+[execute]
+command = "/usr/bin/rsjudge-missing-runtime-xyz {src_file}"
 "#,
     )
     .expect("invalid language definition");
     executors.insert("Missing".to_owned(), def);
 
     let problem = Problem::load(&archive).expect("failed to load the problem");
-    let pipeline = Pipeline::new(executors, permissive_seccomp());
+    let pipeline = Pipeline::new(executors, permissive_seccomp(), permissive_landlock());
     let error = pipeline
         .judge_problem(&problem, "Missing", "print(1)")
         .await

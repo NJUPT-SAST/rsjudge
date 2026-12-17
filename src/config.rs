@@ -10,7 +10,7 @@ use rsjudge_amqp::config::AmqpConfig;
 use rsjudge_grpc::config::GrpcConfig;
 #[cfg(feature = "rest")]
 use rsjudge_rest::config::RestConfig;
-use rsjudge_runner::SeccompConfig;
+use rsjudge_runner::{LandlockConfig, SeccompConfig};
 use rsjudge_traits::language::config::LanguageDef;
 use serde::{Deserialize, Serialize};
 
@@ -20,12 +20,14 @@ use serde::{Deserialize, Serialize};
 /// - `executors`  ← `executors.toml`
 /// - `services`   ← `services.toml`
 /// - `seccomp`    ← `seccomp.toml`
+/// - `landlock`   ← `landlock.toml`
 #[derive(Debug, Deserialize, Serialize)]
 #[allow(dead_code)]
 pub struct Config {
     pub executors: HashMap<String, LanguageDef>,
     pub services: Services,
     pub seccomp: SeccompConfig,
+    pub landlock: LandlockConfig,
 }
 
 /// Optional service configurations.
@@ -49,7 +51,7 @@ pub struct Services {
 
 impl Config {
     /// Load the full configuration from a directory containing
-    /// `executors.toml`, `services.toml` and `seccomp.toml`.
+    /// `executors.toml`, `services.toml`, `seccomp.toml` and `landlock.toml`.
     ///
     /// # Errors
     ///
@@ -58,6 +60,7 @@ impl Config {
         let executors_path = dir.join("executors.toml");
         let services_path = dir.join("services.toml");
         let seccomp_path = dir.join("seccomp.toml");
+        let landlock_path = dir.join("landlock.toml");
 
         let executors_bytes = tokio::fs::read(&executors_path).await.with_context(|| {
             format!(
@@ -71,6 +74,9 @@ impl Config {
         let seccomp_bytes = tokio::fs::read(&seccomp_path)
             .await
             .with_context(|| format!("Cannot read seccomp config at {}", seccomp_path.display()))?;
+        let landlock_bytes = tokio::fs::read(&landlock_path).await.with_context(|| {
+            format!("Cannot read landlock config at {}", landlock_path.display())
+        })?;
 
         let executors: HashMap<String, LanguageDef> = toml::from_slice(&executors_bytes)
             .with_context(|| {
@@ -91,11 +97,18 @@ impl Config {
                 seccomp_path.display()
             )
         })?;
+        let landlock: LandlockConfig = toml::from_slice(&landlock_bytes).with_context(|| {
+            format!(
+                "Failed to parse landlock config at {}",
+                landlock_path.display()
+            )
+        })?;
 
         Ok(Self {
             executors,
             services,
             seccomp,
+            landlock,
         })
     }
 }

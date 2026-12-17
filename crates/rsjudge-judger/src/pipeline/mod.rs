@@ -13,13 +13,14 @@
 //! # use std::num::NonZeroU64;
 //! # use std::time::Duration;
 //! # use rsjudge_judger::pipeline::{Pipeline, RunRequest};
-//! # use rsjudge_runner::SeccompConfig;
+//! # use rsjudge_runner::{LandlockConfig, SeccompConfig};
 //! # use rsjudge_traits::language::config::LanguageDef;
 //! # async fn run(
 //! #     executors: HashMap<String, LanguageDef>,
 //! #     seccomp: SeccompConfig,
+//! #     landlock: LandlockConfig,
 //! # ) -> Result<(), Box<dyn std::error::Error>> {
-//! let pipeline = Pipeline::new(executors, seccomp);
+//! let pipeline = Pipeline::new(executors, seccomp, landlock);
 //! let outcome = pipeline
 //!     .run(RunRequest {
 //!         language: "C".to_owned(),
@@ -45,31 +46,34 @@ mod render;
 mod workspace;
 
 use std::collections::HashMap;
+use std::fs::{canonicalize, read};
 use std::num::NonZeroU64;
-use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-pub use error::PipelineError;
-pub use problem::{Problem, ProblemCase, ProblemError, ProblemLimits, ProblemSubtask, ProblemTask};
-pub use report::{
-    CaseOutcome, CaseResult, CompileReport, ExecutionReport, ProblemOutcome, SubtaskResult,
-    SyscallCount, Verdict,
+use nix::sys::signal::Signal;
+use rsjudge_runner::landlock::{expand_pattern, interpreter_of};
+use rsjudge_runner::{
+    Access, Grant, Handler, LandlockConfig, LandlockSandbox, PhasePolicy, SeccompConfig,
+    WithSeccomp,
 };
-use rsjudge_runner::SeccompConfig;
-use rsjudge_traits::language::config::{ExecType, LanguageDef};
+use rsjudge_traits::language::config::{CommandDef, ExecType, LanguageDef};
 use rsjudge_traits::language::option::LanguageOption;
 use rsjudge_traits::resource::ResourceLimit;
 
+pub use self::error::PipelineError;
 use self::execute::{RunOutput, RunSpec};
+pub use self::problem::{
+    Problem, ProblemCase, ProblemError, ProblemLimits, ProblemSubtask, ProblemTask,
+};
 use self::render::{RenderPaths, render};
+pub use self::report::{
+    CaseOutcome, CaseResult, CompileReport, ExecutionReport, ProblemOutcome, SubtaskResult, Verdict,
+};
 use self::workspace::Workspace;
 use crate::comparer::{CompareResult, Comparer as _, DefaultComparer};
 use crate::judger::request::cases::JudgeType;
-
-/// The signal the kernel sends a process that exceeded its CPU limit.
-const SIGXCPU: i32 = 24;
 
 /// How long a compiler may run before the pipeline gives up on it.
 const DEFAULT_COMPILE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -82,6 +86,9 @@ pub struct Pipeline {
 
     /// The seccomp profile every run executes under.
     seccomp: SeccompConfig,
+
+    /// The file-access policy of the build and run phases.
+    landlock: LandlockConfig,
 
     /// How long the compile step may take.
     compile_timeout: Duration,
@@ -98,6 +105,9 @@ struct CompiledSubmission {
 
     /// The arguments passed to the program.
     args: Vec<String>,
+
+    /// The extra executables the execute command may start.
+    run_allow_exec: Vec<PathBuf>,
 
     /// What the compile or check step produced, when the language has one.
     compile: Option<CompileReport>,
@@ -127,12 +137,18 @@ struct CaseExecution {
 }
 
 impl Pipeline {
-    /// A pipeline over the languages of `executors.toml` and `seccomp.toml`.
+    /// A pipeline over the languages of `executors.toml`, `seccomp.toml` and
+    /// `landlock.toml`.
     #[must_use]
-    pub fn new(executors: HashMap<String, LanguageDef>, seccomp: SeccompConfig) -> Self {
+    pub fn new(
+        executors: HashMap<String, LanguageDef>,
+        seccomp: SeccompConfig,
+        landlock: LandlockConfig,
+    ) -> Self {
         Self {
             executors,
             seccomp,
+            landlock,
             compile_timeout: DEFAULT_COMPILE_TIMEOUT,
         }
     }
@@ -152,8 +168,8 @@ impl Pipeline {
     ///
     /// # Errors
     ///
-    /// Returns an error for an unknown language, a missing runtime, a profile
-    /// without a file policy, and failures of the sandbox itself.
+    /// Returns an error for an unknown language, a missing runtime, and
+    /// failures of the sandbox itself.
     pub async fn run(&self, request: RunRequest) -> Result<CaseOutcome, PipelineError> {
         let compiled = match self
             .compile_submission(&request.language, &request.source)
@@ -203,9 +219,9 @@ impl Pipeline {
     /// # Errors
     ///
     /// Returns an error for an unknown language, an unsupported judge type,
-    /// a missing runtime, a profile without a file policy, a case file that
-    /// cannot be read, and failures of the sandbox itself. A submission that
-    /// does not compile is reported as a [`ProblemOutcome`], not an error.
+    /// a missing runtime, a case file that cannot be read, and failures of
+    /// the sandbox itself. A submission that does not compile is reported as
+    /// a [`ProblemOutcome`], not an error.
     pub async fn judge_problem(
         &self,
         problem: &Problem,
@@ -306,20 +322,17 @@ impl Pipeline {
             .ok_or_else(|| PipelineError::UnknownLanguage(language.to_owned()))?;
 
         let workspace = Workspace::create()?;
-        let source_name = def.src_rename().map_or_else(
-            || format!("main.{}", source_extension(language)),
-            ToOwned::to_owned,
-        );
-        let source_path = workspace.write(&source_name, source.as_bytes())?;
+        // The source keeps a random name unless the language asks for a
+        // specific one, so a submission cannot predict where it is stored.
+        let source_path = match def.src_rename() {
+            Some(name) => workspace.write(name, source.as_bytes())?,
+            None => workspace.write_random("src-", def.src_extension(), source.as_bytes())?,
+        };
 
-        let artifact_name = def.out_rename().map_or_else(
-            || match def.out_extension() {
-                Some(extension) => format!("program.{extension}"),
-                None => "program".to_owned(),
-            },
-            ToOwned::to_owned,
-        );
-        let out_file = workspace.join(&artifact_name);
+        let out_file = match def.out_rename() {
+            Some(name) => workspace.join(name),
+            None => workspace.random_path("out-", def.out_extension())?,
+        };
 
         let option = LanguageOption {
             name: language.to_owned(),
@@ -334,11 +347,12 @@ impl Pipeline {
         // Resolve the runtime before the compile step, so a missing runtime
         // is reported as a configuration error even when the source would
         // fail to compile.
-        let execution = match def.exec_type() {
-            ExecType::Binary { .. } => None,
-            ExecType::ByteCode { execute, .. } | ExecType::SourceCode { execute, .. } => {
-                Some(execute_command(execute, def, &option, &paths)?)
-            }
+        let (execution, run_allow_exec) = match def.exec_type() {
+            ExecType::Binary { .. } => (None, Vec::new()),
+            ExecType::ByteCode { execute, .. } | ExecType::SourceCode { execute, .. } => (
+                Some(execute_command(execute, def, &option, &paths)?),
+                execute.allow_exec().to_vec(),
+            ),
         };
 
         // A source-code language checks the source instead of compiling it.
@@ -350,9 +364,24 @@ impl Pipeline {
 
         let compile = match template {
             Some(template) => {
-                let script = render(template, def, &option, &paths)
+                let script = render(template.command(), def, &option, &paths)
                     .map_err(|message| PipelineError::Render { step, message })?;
-                let report = self.compile(&workspace, &script).await?;
+                let programs =
+                    template
+                        .program_paths()
+                        .map_err(|message| PipelineError::Render {
+                            step: "compile",
+                            message,
+                        })?;
+                let landlock = build_landlock(
+                    &self.landlock.build,
+                    workspace.path(),
+                    true,
+                    &programs,
+                    template.allow_exec(),
+                    None,
+                )?;
+                let report = self.compile(&workspace, &script, landlock).await?;
 
                 if !report.success {
                     return Ok(CompileOutcome::Failed(report));
@@ -385,6 +414,7 @@ impl Pipeline {
             workspace,
             program,
             args,
+            run_allow_exec,
             compile,
         }))
     }
@@ -444,6 +474,15 @@ impl Pipeline {
         let stdout = compiled.workspace.join(&format!("{label}.out"));
         let stderr = compiled.workspace.join(&format!("{label}.err"));
 
+        let landlock = build_landlock(
+            &self.landlock.run,
+            compiled.workspace.path(),
+            false,
+            &[],
+            &compiled.run_allow_exec,
+            Some(&compiled.program),
+        )?;
+
         let spec = RunSpec {
             program: compiled.program.clone(),
             args: compiled.args.clone(),
@@ -453,6 +492,7 @@ impl Pipeline {
             working_dir: compiled.workspace.path().to_path_buf(),
             limits: ResourceLimit::new(limits.time, limits.elapsed, limits.memory, None),
             seccomp: self.seccomp.clone(),
+            landlock,
             elapsed_limit: limits.elapsed,
         };
 
@@ -469,7 +509,6 @@ impl Pipeline {
             elapsed_ms: millis(output.elapsed),
             cpu_time_ms,
             max_rss_kb,
-            syscalls: output.syscalls,
             stdout: read_lossy(&stdout),
             stderr: read_lossy(&stderr),
         };
@@ -514,23 +553,26 @@ impl Pipeline {
         })
     }
 
-    /// Run the rendered compile command in `workspace`.
+    /// Run the rendered compile command in `workspace` under `landlock`.
     async fn compile(
         &self,
         workspace: &Workspace,
         script: &str,
+        landlock: LandlockSandbox,
     ) -> Result<CompileReport, PipelineError> {
         let start = Instant::now();
 
-        let output = tokio::time::timeout(
-            self.compile_timeout,
-            tokio::process::Command::new("sh")
-                .arg("-c")
-                .arg(script)
-                .current_dir(workspace.path())
-                .output(),
-        )
-        .await;
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(script)
+            .current_dir(workspace.path())
+            // Toolchains write temporary files under `TMPDIR`; the workspace
+            // is the only directory the build sandbox grants writes to.
+            .env("TMPDIR", workspace.path());
+        command.with_seccomp(Handler::landlock_only(landlock));
+
+        let output = tokio::time::timeout(self.compile_timeout, command.output()).await;
 
         let output = match output {
             Err(_) => return Err(PipelineError::CompileTimeout(self.compile_timeout)),
@@ -568,19 +610,80 @@ pub struct RunRequest {
     pub memory_limit: Option<NonZeroU64>,
 }
 
+/// Build the Landlock sandbox of a phase.
+///
+/// The static grants come from `landlock.toml`; the dynamic ones grant the
+/// workspace, the executable of every command, the executables its
+/// `allow_exec` names, and the dynamic linker of each ELF binary. A command's
+/// main executable must be an absolute path.
+fn build_landlock(
+    phase: &PhasePolicy,
+    workspace: &Path,
+    writable_workspace: bool,
+    programs: &[PathBuf],
+    allow_exec: &[PathBuf],
+    program: Option<&Path>,
+) -> Result<LandlockSandbox, PipelineError> {
+    let mut grants: Vec<Grant> = phase.grants().collect();
+
+    let workspace = canonicalize(workspace)?;
+    let mut workspace_access = vec![Access::Read];
+    if writable_workspace {
+        workspace_access.extend([Access::Write, Access::Create, Access::Remove]);
+    }
+    grants.push(Grant {
+        path: workspace,
+        access: workspace_access,
+    });
+
+    let mut executables: Vec<PathBuf> = Vec::new();
+    if writable_workspace {
+        // The shell runs the rendered command of the build phase.
+        executables.push(PathBuf::from("/bin/sh"));
+    }
+    if let Some(program) = program {
+        executables.push(program.to_owned());
+    }
+    executables.extend(programs.iter().cloned());
+
+    for pattern in allow_exec {
+        let expanded = expand_pattern(pattern)?;
+        executables.extend(expanded);
+    }
+
+    for executable in executables {
+        let canonical = canonicalize(&executable).map_err(|_| PipelineError::MissingRuntime {
+            program: executable.display().to_string(),
+        })?;
+        grants.push(Grant {
+            path: canonical.clone(),
+            access: vec![Access::Execute, Access::Read],
+        });
+        if let Some(interpreter) = interpreter_of(&canonical)? {
+            grants.push(Grant {
+                path: interpreter,
+                access: vec![Access::Execute, Access::Read],
+            });
+        }
+    }
+
+    Ok(LandlockSandbox::prepare(&grants)?)
+}
+
 /// Render the execute template of `def` and split it into a program and its
 /// arguments.
 fn execute_command(
-    template: &str,
+    template: &CommandDef,
     def: &LanguageDef,
     option: &LanguageOption,
     paths: &RenderPaths<'_>,
 ) -> Result<(PathBuf, Vec<String>), PipelineError> {
-    let command =
-        render(template, def, option, paths).map_err(|message| PipelineError::Render {
+    let command = render(template.command(), def, option, paths).map_err(|message| {
+        PipelineError::Render {
             step: "execute",
             message,
-        })?;
+        }
+    })?;
 
     let mut parts = shell_words::split(&command).map_err(|err| PipelineError::Render {
         step: "execute",
@@ -600,8 +703,8 @@ fn execute_command(
     Ok((program, parts))
 }
 
-/// Resolve the program of an execute template against the run directory and
-/// the `PATH`.
+/// Resolve the program of an execute template: an absolute path, or a path
+/// inside the run directory.
 fn resolve_program(program: &str, workspace: &Path) -> Result<PathBuf, PipelineError> {
     let path = Path::new(program);
 
@@ -627,21 +730,9 @@ fn resolve_program(program: &str, workspace: &Path) -> Result<PathBuf, PipelineE
         });
     }
 
-    std::env::var_os("PATH")
-        .and_then(|paths| {
-            std::env::split_paths(&paths)
-                .map(|dir| dir.join(program))
-                .find(|candidate| is_executable(candidate))
-        })
-        .ok_or_else(|| PipelineError::MissingRuntime {
-            program: program.to_owned(),
-        })
-}
-
-/// Whether `path` is a regular file with an execute bit set.
-fn is_executable(path: &Path) -> bool {
-    path.metadata()
-        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    Err(PipelineError::MissingRuntime {
+        program: program.to_owned(),
+    })
 }
 
 /// Refuse a compile step that produced no artifact.
@@ -655,13 +746,13 @@ fn ensure_artifact(path: &Path) -> Result<(), PipelineError> {
     }
 }
 
-/// The verdict of a run the supervisor completed.
+/// The verdict of a completed run.
 fn verdict_of(output: &RunOutput, memory_limit: Option<NonZeroU64>) -> Verdict {
     if output.timed_out {
         return Verdict::TimeLimitExceeded;
     }
 
-    if output.exit.status.signal() == Some(SIGXCPU) {
+    if output.exit.status.signal() == Some(Signal::SIGXCPU as i32) {
         return Verdict::TimeLimitExceeded;
     }
 
@@ -684,31 +775,9 @@ fn verdict_of(output: &RunOutput, memory_limit: Option<NonZeroU64>) -> Verdict {
     }
 }
 
-/// The extension a language's source file needs so the compiler recognizes
-/// it.
-fn source_extension(language: &str) -> &'static str {
-    match language.to_ascii_lowercase().as_str() {
-        "c" => "c",
-        "c++" | "cpp" | "cplusplus" => "cpp",
-        "c#" | "csharp" | "cs" => "cs",
-        "dart" => "dart",
-        "go" | "golang" => "go",
-        "java" => "java",
-        "javascript" | "js" => "js",
-        "kotlin" | "kt" => "kt",
-        "python" | "py" => "py",
-        "ruby" | "rb" => "rb",
-        "rust" | "rs" => "rs",
-        "swift" => "swift",
-        "typescript" | "ts" => "ts",
-        "zig" => "zig",
-        _ => "txt",
-    }
-}
-
 /// Read a file the run wrote, replacing invalid UTF-8 instead of failing.
 fn read_lossy(path: &Path) -> String {
-    std::fs::read(path).map_or_else(
+    read(path).map_or_else(
         |_| String::new(),
         |bytes| String::from_utf8_lossy(&bytes).into_owned(),
     )
@@ -722,28 +791,15 @@ fn millis(duration: Duration) -> u64 {
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU64;
+    use std::process::ExitStatus;
     use std::time::Duration;
 
-    use rsjudge_runner::{ResourceUsage, SupervisedExit};
+    use nix::sys::signal::Signal;
+    use rsjudge_runner::ResourceUsage;
 
-    use super::{SIGXCPU, source_extension, verdict_of};
+    use super::verdict_of;
     use crate::pipeline::Verdict;
-    use crate::pipeline::execute::RunOutput;
-
-    #[test]
-    fn knows_the_source_extensions_of_the_demo_languages() {
-        assert_eq!(source_extension("C"), "c");
-        assert_eq!(source_extension("C++"), "cpp");
-        assert_eq!(source_extension("Rust"), "rs");
-        assert_eq!(source_extension("python"), "py");
-        assert_eq!(source_extension("unknown"), "txt");
-    }
-
-    #[test]
-    fn extension_matching_ignores_case() {
-        assert_eq!(source_extension("c++"), "cpp");
-        assert_eq!(source_extension("JAVA"), "java");
-    }
+    use crate::pipeline::execute::{RunExit, RunOutput};
 
     #[test]
     fn a_run_stopped_at_the_limit_reports_the_time_limit() {
@@ -762,7 +818,7 @@ mod tests {
 
     #[test]
     fn sigxcpu_reports_the_time_limit() {
-        let output = run_output(false, None, Some(SIGXCPU));
+        let output = run_output(false, None, Some(Signal::SIGXCPU as i32));
 
         assert_eq!(verdict_of(&output, None), Verdict::TimeLimitExceeded);
     }
@@ -794,18 +850,17 @@ mod tests {
         use std::os::unix::process::ExitStatusExt as _;
 
         let status = if exited_normally {
-            std::process::ExitStatus::from_raw(number.unwrap_or(0) << 8)
+            ExitStatus::from_raw(number.unwrap_or(0) << 8)
         } else {
-            std::process::ExitStatus::from_raw(number.unwrap_or(0))
+            ExitStatus::from_raw(number.unwrap_or(0))
         };
 
         let usage = rss_kb.map(|rss| ResourceUsage::new(Duration::ZERO, rss));
 
         RunOutput {
-            exit: SupervisedExit { status, usage },
+            exit: RunExit { status, usage },
             timed_out: false,
             elapsed: Duration::from_millis(1),
-            syscalls: Vec::new(),
         }
     }
 }

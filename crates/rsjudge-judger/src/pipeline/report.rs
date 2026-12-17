@@ -46,23 +46,6 @@ impl Verdict {
     }
 }
 
-/// What the supervisor did with the calls of one syscall.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SyscallCount {
-    /// The syscall name.
-    pub name: String,
-
-    /// The number of calls the supervisor served.
-    pub count: u64,
-
-    /// The number of calls the file policy refused with `ENOSYS`.
-    pub denied: u64,
-
-    /// The number of calls that ended the submission's process group.
-    pub killed: u64,
-}
-
 /// What the compile step of a language produced.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -92,7 +75,7 @@ pub struct ExecutionReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signal: Option<i32>,
 
-    /// Whether the supervisor stopped the program at the elapsed-time limit.
+    /// Whether the run stopped at the elapsed-time limit.
     pub timed_out: bool,
 
     /// Total elapsed time of the run.
@@ -104,28 +87,11 @@ pub struct ExecutionReport {
     /// Peak resident set size of the program, in kibibytes.
     pub max_rss_kb: u64,
 
-    /// The traced syscalls, in name order.
-    pub syscalls: Vec<SyscallCount>,
-
     /// What the program wrote to standard output.
     pub stdout: String,
 
     /// What the program wrote to standard error.
     pub stderr: String,
-}
-
-impl ExecutionReport {
-    /// The number of traced file-access calls the policy refused.
-    #[must_use]
-    pub fn denied_calls(&self) -> u64 {
-        self.syscalls.iter().map(|syscall| syscall.denied).sum()
-    }
-
-    /// The number of traced file-access calls that ended the process group.
-    #[must_use]
-    pub fn killed_calls(&self) -> u64 {
-        self.syscalls.iter().map(|syscall| syscall.killed).sum()
-    }
 }
 
 /// The result of one submission.

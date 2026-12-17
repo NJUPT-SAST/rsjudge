@@ -133,7 +133,9 @@ mod tests {
         toml::from_str(
             r#"
 exec_type = "binary"
-compile = "gcc {...flags} -o {out_file} {src_file}"
+
+[compile]
+command = "/usr/bin/gcc {...flags} -o {out_file} {src_file}"
 
 [options.O2]
 type = "bool"
@@ -182,7 +184,7 @@ C11 = "-std=c11"
         };
 
         let rendered = render(
-            "gcc {...flags} -o {out_file} {src_file}",
+            "/usr/bin/gcc {...flags} -o {out_file} {src_file}",
             &language(),
             &option(&[]),
             &paths,
@@ -191,7 +193,7 @@ C11 = "-std=c11"
 
         assert_eq!(
             rendered,
-            "gcc -O2 -std=c99 -o /tmp/run/program '/tmp/run/src file.c'"
+            "/usr/bin/gcc -O2 -std=c99 -o /tmp/run/program '/tmp/run/src file.c'"
         );
     }
 
