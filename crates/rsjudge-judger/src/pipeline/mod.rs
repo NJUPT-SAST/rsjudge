@@ -67,7 +67,7 @@ use self::execute::{RunOutput, RunSpec};
 pub use self::problem::{
     Problem, ProblemCase, ProblemError, ProblemLimits, ProblemSubtask, ProblemTask,
 };
-use self::render::{RenderPaths, render};
+use self::render::{RenderPaths, render, render_env};
 pub use self::report::{
     CaseOutcome, CaseResult, CompileReport, ExecutionReport, ProblemOutcome, SubtaskResult, Verdict,
 };
@@ -76,7 +76,7 @@ use crate::comparer::{CompareResult, Comparer as _, DefaultComparer};
 use crate::judger::request::cases::JudgeType;
 
 /// How long a compiler may run before the pipeline gives up on it.
-const DEFAULT_COMPILE_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_COMPILE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Everything one submission needs to be compiled and run.
 #[derive(Debug, Clone)]
@@ -108,6 +108,9 @@ struct CompiledSubmission {
 
     /// The extra executables the execute command may start.
     run_allow_exec: Vec<PathBuf>,
+
+    /// The environment variables of the execute step.
+    run_env: HashMap<String, String>,
 
     /// What the compile or check step produced, when the language has one.
     compile: Option<CompileReport>,
@@ -321,6 +324,15 @@ impl Pipeline {
             .get(language)
             .ok_or_else(|| PipelineError::UnknownLanguage(language.to_owned()))?;
 
+        if let Some(reason) = reject_reason(def, source) {
+            return Ok(CompileOutcome::Failed(CompileReport {
+                success: false,
+                duration_ms: 0,
+                stdout: String::new(),
+                stderr: reason,
+            }));
+        }
+
         let workspace = Workspace::create()?;
         // The source keeps a random name unless the language asks for a
         // specific one, so a submission cannot predict where it is stored.
@@ -347,11 +359,16 @@ impl Pipeline {
         // Resolve the runtime before the compile step, so a missing runtime
         // is reported as a configuration error even when the source would
         // fail to compile.
-        let (execution, run_allow_exec) = match def.exec_type() {
-            ExecType::Binary { .. } => (None, Vec::new()),
+        let (execution, run_allow_exec, run_env) = match def.exec_type() {
+            ExecType::Binary { .. } => (
+                None,
+                Vec::new(),
+                render_env_map(def, None, &option, &paths, "execute")?,
+            ),
             ExecType::ByteCode { execute, .. } | ExecType::SourceCode { execute, .. } => (
                 Some(execute_command(execute, def, &option, &paths)?),
                 execute.allow_exec().to_vec(),
+                render_env_map(def, Some(execute), &option, &paths, "execute")?,
             ),
         };
 
@@ -366,6 +383,7 @@ impl Pipeline {
             Some(template) => {
                 let script = render(template.command(), def, &option, &paths)
                     .map_err(|message| PipelineError::Render { step, message })?;
+                let env = render_env_map(def, Some(template), &option, &paths, step)?;
                 let programs =
                     template
                         .program_paths()
@@ -381,7 +399,7 @@ impl Pipeline {
                     template.allow_exec(),
                     None,
                 )?;
-                let report = self.compile(&workspace, &script, landlock).await?;
+                let report = self.compile(&workspace, &script, landlock, &env).await?;
 
                 if !report.success {
                     return Ok(CompileOutcome::Failed(report));
@@ -415,6 +433,7 @@ impl Pipeline {
             program,
             args,
             run_allow_exec,
+            run_env,
             compile,
         }))
     }
@@ -494,6 +513,7 @@ impl Pipeline {
             seccomp: self.seccomp.clone(),
             landlock,
             elapsed_limit: limits.elapsed,
+            env: compiled.run_env.clone(),
         };
 
         let output = tokio::task::spawn_blocking(move || execute::run(spec))
@@ -559,17 +579,15 @@ impl Pipeline {
         workspace: &Workspace,
         script: &str,
         landlock: LandlockSandbox,
+        env: &HashMap<String, String>,
     ) -> Result<CompileReport, PipelineError> {
         let start = Instant::now();
 
         let mut command = tokio::process::Command::new("/bin/sh");
-        command
-            .arg("-c")
-            .arg(script)
-            .current_dir(workspace.path())
-            // Toolchains write temporary files under `TMPDIR`; the workspace
-            // is the only directory the build sandbox grants writes to.
-            .env("TMPDIR", workspace.path());
+        command.arg("-c").arg(script).current_dir(workspace.path());
+        for (key, value) in env {
+            command.env(key, value);
+        }
         command.with_seccomp(Handler::landlock_only(landlock));
 
         let output = tokio::time::timeout(self.compile_timeout, command.output()).await;
@@ -701,6 +719,39 @@ fn execute_command(
     let program = resolve_program(&program, paths.tmp_dir)?;
 
     Ok((program, parts))
+}
+
+/// Render the environment of one stage: the language-level variables first,
+/// then the command-level ones, which win on conflict.
+fn render_env_map(
+    def: &LanguageDef,
+    command: Option<&CommandDef>,
+    option: &LanguageOption,
+    paths: &RenderPaths<'_>,
+    step: &'static str,
+) -> Result<HashMap<String, String>, PipelineError> {
+    let mut env = HashMap::new();
+
+    let layers = [Some(def.env()), command.map(CommandDef::env)];
+    for layer in layers.into_iter().flatten() {
+        for (key, value) in layer {
+            let rendered = render_env(value, def, option, paths)
+                .map_err(|message| PipelineError::Render { step, message })?;
+            env.insert(key.clone(), rendered);
+        }
+    }
+
+    Ok(env)
+}
+
+/// Check `source` against the reject rules of `def` and report a generic
+/// violation as a compile error.
+fn reject_reason(def: &LanguageDef, source: &str) -> Option<String> {
+    if def.reject().iter().any(|rule| rule.is_match(source)) {
+        return Some("code violation".to_owned());
+    }
+
+    None
 }
 
 /// Resolve the program of an execute template: an absolute path, or a path

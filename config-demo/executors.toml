@@ -68,47 +68,49 @@ default = "C++17"
 "C++20" = "-std=c++20"
 
 ["C#"]
-# Only mono is supported now, .NET SDK is under development.
-exec_type = "byte_code"
+version = "$(dotnet --version)"
+exec_type = "binary"
 src_extension = "cs"
-version = "$(mono --version | head -n1)"
-out_rename = "Program.exe"
+src_rename = "Program.cs"
+reject = ['^\u{FEFF}?[^\S\r\n]*#[^\S\r\n]*:']
+env = { DOTNET_EnableDiagnostics = "0", DOTNET_LTTng = "0" }
 
 ["C#".compile]
-command = "/usr/bin/mcs -o+ -out:{out_file} {src_file}"
-allow_exec = []
+command = "/usr/bin/dotnet publish {src_file} --output {tmp_dir}/publish --nologo -v quiet --disable-build-servers -p:PublishAot=false -p:PublishSingleFile=true -p:DebugType=none {...flags} && /usr/bin/mv {tmp_dir}/publish/Program {out_file}"
+allow_exec = [
+    "/usr/share/dotnet/sdk/*/Roslyn/bincore/csc",
+    "/usr/bin/ls",
+    "/usr/bin/mv",
+    "/usr/bin/clang",
+    "/usr/bin/ld.bfd",
+    "/usr/bin/llvm-objcopy*",
+    "~/.nuget/packages/*/*/tools/ilc",
+]
 
-["C#".execute]
-command = "/usr/bin/mono {out_file}"
-allow_exec = []
+["C#".options.NativeAOT]
+type = "bool"
+target = "flags"
+default = false
+enable = "-p:PublishAot=true"
 
 [Dart]
 # Install Dart SDK as described in https://dart.dev/get-dart
 exec_type = "binary"
 src_extension = "dart"
-
-[Dart.compile]
-command = "/usr/bin/dart compile exe -o {out_file} {src_file}"
-allow_exec = []
+compile.command = "/usr/bin/dart compile exe -o {out_file} {src_file}"
 
 [Go]
 exec_type = "binary"
 src_extension = "go"
 version = "$(go version)"
-
-[Go.compile]
-command = "/usr/bin/go build -o {out_file} {src_file}"
-allow_exec = []
+compile.command = "/usr/bin/go build -o {out_file} {src_file}"
 
 [Java]
 exec_type = "byte_code"
 version = "$(java --version | head -n1)"
 src_rename = "Main.java"
 out_extension = "jar"
-
-[Java.compile]
-command = "/usr/bin/javac -d {tmp_dir} Main.java && /usr/bin/jar -cvfe {out_file} Main -C {tmp_dir} *"
-allow_exec = []
+compile.command = "/usr/bin/javac -d {tmp_dir} Main.java && /usr/bin/jar -cvfe {out_file} Main -C {tmp_dir} *"
 
 [Java.execute]
 command = "/usr/bin/java -jar {out_file}"
@@ -118,14 +120,8 @@ allow_exec = ["/usr/lib/jvm/*/lib/jspawnhelper"]
 exec_type = "source_code"
 src_extension = "js"
 version = "Node.js $(node -v)"
-
-[JavaScript.check]
-command = "/usr/bin/node -c {src_file}"
-allow_exec = []
-
-[JavaScript.execute]
-command = "/usr/bin/node {src_file}"
-allow_exec = []
+check.command = "/usr/bin/node -c {src_file}"
+execute.command = "/usr/bin/node {src_file}"
 
 [Kotlin]
 exec_type = "byte_code"
@@ -147,27 +143,15 @@ allow_exec = ["/usr/lib/jvm/*/lib/jspawnhelper"]
 exec_type = "source_code"
 src_extension = "py"
 version = "$(python3 -V)"
-
-[Python.check]
-command = "/usr/bin/python3 -m py_compile {src_file}"
-allow_exec = []
-
-[Python.execute]
-command = "/usr/bin/python3 -I -S {src_file}"
-allow_exec = []
+check.command = "/usr/bin/python3 -m py_compile {src_file}"
+execute.command = "/usr/bin/python3 -I -S {src_file}"
 
 [Ruby]
 exec_type = "source_code"
 src_extension = "rb"
 version = "$(ruby --version)"
-
-[Ruby.check]
-command = "/usr/bin/ruby -c {src_file}"
-allow_exec = []
-
-[Ruby.execute]
-command = "/usr/bin/ruby {src_file}"
-allow_exec = []
+check.command = "/usr/bin/ruby -c {src_file}"
+execute.command = "/usr/bin/ruby {src_file}"
 
 [Rust]
 exec_type = "binary"
@@ -188,28 +172,19 @@ allow_exec = [
 exec_type = "byte_code"
 src_extension = "ts"
 version = "TypeScript $(tsc -v), Node.js $(node -v)"
+execute.command = "/usr/bin/node {out_file}"
 
 [TypeScript.compile]
 command = "/usr/bin/tsc {src_file} --outFile {out_file}"
 allow_exec = ["/usr/bin/node"]
 
-[TypeScript.execute]
-command = "/usr/bin/node {out_file}"
-allow_exec = []
-
 [Swift]
 exec_type = "binary"
 src_extension = "swift"
-
-[Swift.compile]
-command = "/usr/bin/swiftc -o {out_file} {src_file}"
-allow_exec = []
+compile.command = "/usr/bin/swiftc -o {out_file} {src_file}"
 
 [Zig]
 exec_type = "binary"
 src_extension = "zig"
 version = "Zig $(zig version)"
-
-[Zig.compile]
-command = "/usr/bin/zig build-exe -femit-bin={out_file} {src_file}"
-allow_exec = []
+compile.command = "/usr/bin/zig build-exe -femit-bin={out_file} {src_file}"
