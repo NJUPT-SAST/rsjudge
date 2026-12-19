@@ -2,10 +2,12 @@
 
 //! Language representation from configuration file.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use indexmap::IndexMap;
-use serde::{Deserialize, Serialize};
+use regex::{Regex, RegexBuilder};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use crate::language::option::ConfigValue;
 
@@ -31,20 +33,30 @@ pub struct LanguageDef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     out_extension: Option<String>,
 
+    /// Environment variables inherited by every stage of the language.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    env: HashMap<String, String>,
+
+    /// Regular expressions that reject a submission when a line matches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reject: Vec<RejectRule>,
+
     #[serde(default)]
     options: IndexMap<String, ConfigDef>,
     version: Option<String>,
 }
 
-/// A command of one language stage and the extra executables it may start.
+/// A command of one language stage and the environment it runs in.
 ///
 /// `command` is a shell template whose first word of every command (including
 /// the commands joined with `&&`) must be an absolute path. `allow_exec` lists
 /// the executables the command implicitly runs — compiler helpers such as
 /// `cc1`, `as` or `ld` — as absolute paths, where `*` matches one path
 /// component. The main executable is derived from `command` and does not need
-/// to be repeated here.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// to be repeated here. `env` adds or overrides environment variables for the
+/// process and its children; the value may use the same path placeholders as
+/// `command`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CommandDef {
     /// The command template.
     pub command: String,
@@ -52,6 +64,10 @@ pub struct CommandDef {
     /// Extra executables the command may start.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allow_exec: Vec<PathBuf>,
+
+    /// Environment variables set for this command.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub env: HashMap<String, String>,
 }
 
 impl CommandDef {
@@ -65,6 +81,12 @@ impl CommandDef {
     #[must_use]
     pub fn allow_exec(&self) -> &[PathBuf] {
         &self.allow_exec
+    }
+
+    /// The environment variables set for this command.
+    #[must_use]
+    pub fn env(&self) -> &HashMap<String, String> {
+        &self.env
     }
 
     /// The absolute path of the first word of every command in the template.
@@ -126,6 +148,54 @@ pub enum ExecType {
     },
 }
 
+/// A pattern that rejects a submission when any line matches it.
+#[derive(Debug, Clone)]
+pub struct RejectRule {
+    /// The pattern as written in the configuration.
+    pattern: String,
+
+    /// The compiled regular expression, matched line by line.
+    regex: Regex,
+}
+
+impl RejectRule {
+    /// Whether `source` contains a line matching the rule.
+    #[must_use]
+    pub fn is_match(&self, source: &str) -> bool {
+        self.regex.is_match(source)
+    }
+
+    /// The pattern as written in the configuration.
+    #[must_use]
+    pub fn pattern(&self) -> &str {
+        &self.pattern
+    }
+}
+
+impl Serialize for RejectRule {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&self.pattern)
+    }
+}
+
+impl<'de> Deserialize<'de> for RejectRule {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let pattern = String::deserialize(deserializer)?;
+        let regex = RegexBuilder::new(&pattern)
+            .multi_line(true)
+            .build()
+            .map_err(de::Error::custom)?;
+
+        Ok(Self { pattern, regex })
+    }
+}
+
 /// Additional dynamic configuration definition for the language.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "type")]
@@ -180,6 +250,18 @@ impl LanguageDef {
     #[must_use]
     pub fn out_extension(&self) -> Option<&str> {
         self.out_extension.as_deref()
+    }
+
+    /// Environment variables inherited by every stage of the language.
+    #[must_use]
+    pub fn env(&self) -> &HashMap<String, String> {
+        &self.env
+    }
+
+    /// Regular expressions that reject a submission when a line matches.
+    #[must_use]
+    pub fn reject(&self) -> &[RejectRule] {
+        &self.reject
     }
 
     /// The options the language exposes to its users.
@@ -283,8 +365,6 @@ impl ConfigDef {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::fs::File;
-    use std::io::Read;
 
     use indexmap::{IndexMap, indexmap};
     use toml::toml;
@@ -298,6 +378,7 @@ mod tests {
                 compile: CommandDef {
                     command: "/usr/bin/gcc {...flags} -o {out_file} {src_file}".into(),
                     allow_exec: Vec::new(),
+                    env: HashMap::new(),
                 },
             },
 
@@ -305,6 +386,8 @@ mod tests {
             src_extension: None,
             out_rename: None,
             out_extension: None,
+            env: HashMap::new(),
+            reject: Vec::new(),
 
             options: indexmap! {
                 "O2".into() => ConfigDef::Bool {
@@ -394,11 +477,75 @@ mod tests {
 
     #[test]
     fn deserialize_config_demo() {
-        let mut demo = File::open("../../config-demo/executors.toml").unwrap();
-        let mut input = String::new();
-        demo.read_to_string(&mut input).unwrap();
-        let output = toml::from_str::<IndexMap<String, LanguageDef>>(&input).unwrap();
+        let input = include_str!("../../../../config-demo/executors.toml");
+        let output = toml::from_str::<IndexMap<String, LanguageDef>>(input).unwrap();
 
         println!("{output:#?}");
+
+        let csharp = output.get("C#").expect("C# is missing from the demo");
+        assert!(
+            csharp
+                .reject()
+                .iter()
+                .any(|rule| rule.is_match("\u{feff}  #:property PublishAot=true\n")),
+            "the C# reject rule did not match a directive line"
+        );
+        assert!(
+            !csharp
+                .reject()
+                .iter()
+                .any(|rule| rule.is_match("Console.WriteLine(\"#:not a directive\");\n")),
+            "the C# reject rule matched ordinary source"
+        );
+    }
+
+    #[test]
+    fn deserializes_env_and_reject_rules() {
+        let languages: HashMap<String, LanguageDef> = toml::from_str(
+            r#"
+[C]
+exec_type = "source_code"
+env = { STAGE = "all" }
+reject = ['^\s*#[^\s]*:']
+
+[C.execute]
+command = "/bin/cat {src_file}"
+env = { STAGE = "run" }
+"#,
+        )
+        .expect("invalid language definition");
+
+        let language = languages.get("C").expect("missing language");
+        assert_eq!(language.env().get("STAGE").map(String::as_str), Some("all"));
+        assert_eq!(language.reject().len(), 1);
+        assert!(language.reject()[0].is_match("#:property X=1\n"));
+        assert!(!language.reject()[0].is_match("Console.WriteLine(1);\n"));
+        assert_eq!(
+            language
+                .exec_type()
+                .execute()
+                .expect("missing execute")
+                .env()
+                .get("STAGE")
+                .map(String::as_str),
+            Some("run")
+        );
+    }
+
+    #[test]
+    fn rejects_an_invalid_reject_pattern_at_load() {
+        let error = toml::from_str::<HashMap<String, LanguageDef>>(
+            r#"
+[C]
+exec_type = "source_code"
+reject = ["("]
+
+[C.execute]
+command = "/bin/cat {src_file}"
+"#,
+        )
+        .expect_err("an invalid pattern was accepted");
+
+        assert!(error.to_string().contains("regex"), "{error}");
     }
 }

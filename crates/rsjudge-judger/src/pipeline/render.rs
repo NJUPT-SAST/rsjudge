@@ -45,6 +45,35 @@ pub fn render(
     option: &LanguageOption,
     paths: &RenderPaths<'_>,
 ) -> Result<String, String> {
+    render_inner(template, def, option, paths, true)
+}
+
+/// Render an environment value for `def`, with paths left unquoted.
+///
+/// Environment values are passed to the child process directly rather than
+/// through a shell, so path placeholders expand to the bare path.
+///
+/// # Errors
+///
+/// Returns a message when the template names an unknown placeholder, when an
+/// override does not fit its option, or when an override names an option the
+/// language does not define.
+pub fn render_env(
+    template: &str,
+    def: &LanguageDef,
+    option: &LanguageOption,
+    paths: &RenderPaths<'_>,
+) -> Result<String, String> {
+    render_inner(template, def, option, paths, false)
+}
+
+fn render_inner(
+    template: &str,
+    def: &LanguageDef,
+    option: &LanguageOption,
+    paths: &RenderPaths<'_>,
+    quote_paths: bool,
+) -> Result<String, String> {
     let fragments = collect_fragments(def, option)?;
 
     let mut rendered = String::with_capacity(template.len());
@@ -59,7 +88,7 @@ pub fn render(
         };
 
         let name = &after[..end];
-        rendered.push_str(&resolve(name, paths, &fragments)?);
+        rendered.push_str(&resolve(name, paths, &fragments, quote_paths)?);
 
         rest = &after[end + 1..];
     }
@@ -73,6 +102,7 @@ fn resolve(
     name: &str,
     paths: &RenderPaths<'_>,
     fragments: &HashMap<String, Vec<String>>,
+    quote_paths: bool,
 ) -> Result<String, String> {
     if let Some(group) = name.strip_prefix("...") {
         return Ok(fragments.get(group).cloned().unwrap_or_default().join(" "));
@@ -85,7 +115,12 @@ fn resolve(
         _ => return Err(format!("unknown placeholder `{{{name}}}`")),
     };
 
-    Ok(shell_words::quote(path.to_string_lossy().as_ref()).into_owned())
+    let path = path.to_string_lossy();
+    if quote_paths {
+        Ok(shell_words::quote(path.as_ref()).into_owned())
+    } else {
+        Ok(path.into_owned())
+    }
 }
 
 /// Group the fragment every option contributes under the option's target.
@@ -127,7 +162,7 @@ mod tests {
     use rsjudge_traits::language::config::LanguageDef;
     use rsjudge_traits::language::option::{ConfigValue, LanguageOption};
 
-    use super::{RenderPaths, render};
+    use super::{RenderPaths, render, render_env};
 
     fn language() -> LanguageDef {
         toml::from_str(
@@ -258,5 +293,25 @@ C11 = "-std=c11"
         let error = render("{...flags}", &language(), &option, &paths).unwrap_err();
 
         assert!(error.contains("expected a boolean"));
+    }
+
+    #[test]
+    fn environment_values_expand_paths_without_quoting() {
+        let (src, out, tmp) = paths();
+        let paths = RenderPaths {
+            src_file: &src,
+            out_file: &out,
+            tmp_dir: &tmp,
+        };
+
+        let rendered = render_env(
+            "{tmp_dir}/cache-{out_file}",
+            &language(),
+            &option(&[]),
+            &paths,
+        )
+        .expect("failed to render");
+
+        assert_eq!(rendered, "/tmp/run/cache-/tmp/run/program");
     }
 }

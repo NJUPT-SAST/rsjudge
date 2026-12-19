@@ -2,6 +2,7 @@
 
 //! One execution of a compiled program under the sandbox.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
@@ -58,6 +59,9 @@ pub struct RunSpec {
 
     /// The total elapsed-time limit of the run. `None` means unlimited.
     pub elapsed_limit: Option<Duration>,
+
+    /// The environment variables set for the run.
+    pub env: HashMap<String, String>,
 }
 
 /// The exit of a run and the resources it used.
@@ -108,6 +112,9 @@ pub fn run(spec: RunSpec) -> Result<RunOutput, PipelineError> {
         .stdin(stdin)
         .stdout(Stdio::from(File::create(&spec.stdout)?))
         .stderr(Stdio::from(File::create(&spec.stderr)?));
+    for (key, value) in &spec.env {
+        cmd.env(key, value);
+    }
 
     // A process group of its own lets the wait stop every process the
     // submission leaves behind once the run ends.

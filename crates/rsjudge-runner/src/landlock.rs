@@ -20,7 +20,7 @@
 use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::{io, str};
+use std::{env, io, str};
 
 use landlock::{
     ABI, Access as _, AccessFs, BitFlags, CompatLevel, Compatible as _, PathBeneath, PathFd,
@@ -29,6 +29,11 @@ use landlock::{
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
+
+/// The home directory of the current user, as `~` patterns expand it.
+fn home_dir() -> Option<PathBuf> {
+    env::var_os("HOME").map(PathBuf::from)
+}
 
 /// A group of filesystem accesses granted by one rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,8 +243,10 @@ impl LandlockSandbox {
 ///
 /// A `*` matches any sequence of bytes within one path component, and `**`
 /// matches zero or more path components (for example
-/// `/usr/lib*/gcc/**/cc1`). A pattern without a wildcard is returned
-/// unchanged, whether or not the file exists. A glob that matches nothing
+/// `/usr/lib*/gcc/**/cc1`). A leading `~` stands for the current user's home
+/// directory (`HOME`), so `~/.nuget/**/tools/ilc` expands beneath it. A
+/// pattern without a wildcard is returned unchanged, whether or not the file
+/// exists. A glob that matches nothing
 /// yields no paths: toolchains place their helpers in different directories
 /// across distributions (GCC uses `lib/gcc` or `lib64/gcc` on Arch and
 /// `libexec/gcc` on Debian/Ubuntu), so an unmatched alternative is skipped
@@ -248,18 +255,15 @@ impl LandlockSandbox {
 ///
 /// # Errors
 ///
-/// Returns an error when a pattern is not absolute or is not a valid glob.
+/// Returns an error when a pattern is neither absolute nor starts with `~`,
+/// when `HOME` is unset for a `~` pattern, or when the pattern is not a valid
+/// glob.
 pub fn expand_pattern(pattern: &Path) -> io::Result<Vec<PathBuf>> {
-    if !pattern.is_absolute() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "the allow_exec pattern `{}` must be an absolute path",
-                pattern.display()
-            ),
-        ));
-    }
+    expand_pattern_with_home(pattern, home_dir().as_deref())
+}
 
+/// Expand `pattern`, resolving a leading `~` against `home`.
+fn expand_pattern_with_home(pattern: &Path, home: Option<&Path>) -> io::Result<Vec<PathBuf>> {
     let text = pattern.to_str().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -269,11 +273,30 @@ pub fn expand_pattern(pattern: &Path) -> io::Result<Vec<PathBuf>> {
             ),
         )
     })?;
-    if !text.contains(['*', '?', '[']) {
-        return Ok(vec![pattern.to_owned()]);
+
+    let expanded = if let Some(rest) = text.strip_prefix("~/") {
+        let home = home.ok_or_else(|| missing_home(pattern))?;
+        home.join(rest)
+    } else if text == "~" {
+        home.ok_or_else(|| missing_home(pattern))?.to_owned()
+    } else if pattern.is_absolute() {
+        pattern.to_owned()
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "the allow_exec pattern `{}` must be an absolute path or start with ~",
+                pattern.display()
+            ),
+        ));
+    };
+
+    let resolved = expanded.to_string_lossy();
+    if !resolved.contains(['*', '?', '[']) {
+        return Ok(vec![expanded]);
     }
 
-    let matches = glob::glob(text).map_err(|err| {
+    let matches = glob::glob(&resolved).map_err(|err| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("invalid allow_exec pattern `{}`: {err}", pattern.display()),
@@ -293,6 +316,17 @@ pub fn expand_pattern(pattern: &Path) -> io::Result<Vec<PathBuf>> {
         }
     }
     Ok(paths)
+}
+
+/// The error a `~` pattern raises when `HOME` is not set.
+fn missing_home(pattern: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        format!(
+            "the allow_exec pattern `{}` uses ~ but HOME is not set",
+            pattern.display()
+        ),
+    )
 }
 
 /// The dynamic linker an ELF executable names in its `PT_INTERP` segment.
@@ -377,7 +411,7 @@ mod tests {
 
     use super::{
         Access, AllowRule, Grant, LandlockConfig, LandlockSandbox, PhasePolicy, expand_pattern,
-        interpreter_of,
+        expand_pattern_with_home, interpreter_of,
     };
 
     #[test]
@@ -560,6 +594,28 @@ access = ["read"]
         let pattern = root.join("lib*/gcc/**/cc1");
         let expanded = expand_pattern(&pattern).expect("failed to expand the glob");
         assert_eq!(expanded, vec![cc1]);
+
+        let _ = remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tilde_expands_against_the_home_directory() {
+        let root = temp_dir().join(format!("rsjudge-home-test-{}", process::id()));
+        let _ = remove_dir_all(&root);
+        let tools = root.join(".nuget").join("packages").join("ilc").join("1.0");
+        create_dir_all(&tools).expect("failed to create the home tree");
+        let ilc = tools.join("ilc");
+        write(&ilc, b"x").expect("failed to write the fixture");
+
+        let expanded = expand_pattern_with_home(Path::new("~/.nuget/**/ilc"), Some(root.as_path()))
+            .expect("failed to expand the home pattern");
+        assert_eq!(expanded, vec![ilc]);
+
+        let unknown = expand_pattern_with_home(Path::new("~/.nuget/ilc"), Some(root.as_path()))
+            .expect("a literal home pattern failed");
+        assert_eq!(unknown, vec![root.join(".nuget").join("ilc")]);
+
+        assert!(expand_pattern_with_home(Path::new("~/.nuget/**/ilc"), None).is_err());
 
         let _ = remove_dir_all(&root);
     }

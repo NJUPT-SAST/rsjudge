@@ -37,20 +37,32 @@ fn gcc_available() -> bool {
 }
 
 fn executors() -> HashMap<String, LanguageDef> {
-    let path = concat!(
+    let text = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../config-demo/executors.toml"
-    );
-    let text = std::fs::read_to_string(path).expect("cannot read executors.toml");
+    ));
 
-    toml::from_str(&text).expect("cannot parse executors.toml")
+    toml::from_str(text).expect("cannot parse executors.toml")
 }
 
-fn fixture(name: &str) -> String {
-    let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
-
-    std::fs::read_to_string(path).expect("cannot read the fixture")
+/// Read a test fixture at compile time.
+macro_rules! fixture {
+    ($name:literal) => {
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/",
+            $name
+        ))
+    };
 }
+
+const HELLO_C: &str = fixture!("hello.c");
+const BROKEN_C: &str = fixture!("broken.c.invalid");
+const SPIN_C: &str = fixture!("spin.c");
+const HELLO_CS: &str = fixture!("hello.cs");
+const PROBLEM_SIMPLE: &str = fixture!("problem-simple.toml");
+const PROBLEM_SUBTASK: &str = fixture!("problem-subtask.toml");
+const PROBLEM_SINGLE: &str = fixture!("problem-single.toml");
 
 fn permissive_seccomp() -> SeccompConfig {
     serde_json::from_value(json!({
@@ -63,7 +75,15 @@ fn phase() -> PhasePolicy {
     PhasePolicy {
         allow: vec![AllowRule {
             paths: vec!["/".into()],
-            access: vec![Access::Read],
+            access: vec![
+                Access::Read,
+                Access::Execute,
+                Access::Write,
+                Access::Create,
+                Access::Remove,
+                Access::Refer,
+                Access::Symlink,
+            ],
         }],
     }
 }
@@ -104,7 +124,7 @@ async fn a_hello_world_compiles_runs_and_reports() {
         return;
     }
 
-    let mut request = request(fixture("hello.c"));
+    let mut request = request(HELLO_C.to_owned());
     request.stdin = Some("rsjudge\n".to_owned());
 
     let outcome = pipeline(permissive_seccomp())
@@ -134,7 +154,7 @@ async fn an_unlimited_run_still_reports() {
         return;
     }
 
-    let mut request = request(fixture("hello.c"));
+    let mut request = request(HELLO_C.to_owned());
     request.stdin = Some("rsjudge\n".to_owned());
     request.time_limit = None;
     request.elapsed_limit = None;
@@ -159,7 +179,7 @@ async fn a_compile_error_reports_the_compiler_output() {
         return;
     }
 
-    let outcome = run(&pipeline(permissive_seccomp()), fixture("broken.c.invalid")).await;
+    let outcome = run(&pipeline(permissive_seccomp()), BROKEN_C.to_owned()).await;
 
     assert_eq!(outcome.verdict, Verdict::CompileError);
 
@@ -241,7 +261,7 @@ async fn a_spinning_program_hits_the_elapsed_limit() {
         return;
     }
 
-    let mut request = request(fixture("spin.c"));
+    let mut request = request(SPIN_C.to_owned());
     request.time_limit = Some(Duration::from_secs(10));
     request.elapsed_limit = Some(Duration::from_millis(300));
 
@@ -263,27 +283,12 @@ fn python_available() -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
-const SIMPLE_PROBLEM: &str = r#"
-score = 100
-
-[judge]
-judgeType = "classic"
-
-[resourceLimits]
-time = 1000
-memory = 256
-
-[task]
-taskType = "simple"
-
-[[task.cases]]
-input = "1.in"
-answer = "1.ans"
-
-[[task.cases]]
-input = "2.in"
-answer = "2.ans"
-"#;
+fn dotnet_available() -> bool {
+    Command::new("dotnet")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
 
 fn write_archive(dir: &TempDir, name: &str, files: &[(&str, &str)]) -> PathBuf {
     let path = dir.path().join(name);
@@ -309,11 +314,12 @@ fn write_archive(dir: &TempDir, name: &str, files: &[(&str, &str)]) -> PathBuf {
 }
 
 fn simple_problem(dir: &TempDir) -> PathBuf {
+    let problem = PROBLEM_SIMPLE;
     write_archive(
         dir,
         "problem.tar.zst",
         &[
-            ("problem.toml", SIMPLE_PROBLEM),
+            ("problem.toml", problem),
             ("1.in", "rsjudge\n"),
             ("1.ans", "hello, rsjudge\n"),
             ("2.in", "rsjudge\n"),
@@ -334,7 +340,7 @@ async fn a_problem_runs_every_case_and_scores_the_submission() {
 
     let problem = Problem::load(&archive).expect("failed to load the problem");
     let outcome = pipeline(permissive_seccomp())
-        .judge_problem(&problem, "C", &fixture("hello.c"))
+        .judge_problem(&problem, "C", HELLO_C)
         .await
         .expect("the problem run failed");
 
@@ -362,37 +368,12 @@ async fn a_failed_case_zeroes_its_subtask() {
     }
 
     let dir = TempDir::new().expect("failed to create the problem directory");
+    let problem_toml = PROBLEM_SUBTASK;
     let archive = write_archive(
         &dir,
         "problem.tar.zst",
         &[
-            (
-                "problem.toml",
-                r#"
-score = 100
-
-[judge]
-judgeType = "classic"
-
-[resourceLimits]
-time = 1000
-memory = 256
-
-[task]
-taskType = "subtask"
-
-[[task.subtasks]]
-score = 100
-
-[[task.subtasks.cases]]
-input = "1.in"
-answer = "1.ans"
-
-[[task.subtasks.cases]]
-input = "2.in"
-answer = "2.ans"
-"#,
-            ),
+            ("problem.toml", problem_toml),
             ("1.in", "rsjudge\n"),
             ("1.ans", "hello, rsjudge\n"),
             ("2.in", "rsjudge\n"),
@@ -402,7 +383,7 @@ answer = "2.ans"
 
     let problem = Problem::load(&archive).expect("failed to load the problem");
     let outcome = pipeline(permissive_seccomp())
-        .judge_problem(&problem, "C", &fixture("hello.c"))
+        .judge_problem(&problem, "C", HELLO_C)
         .await
         .expect("the problem run failed");
 
@@ -430,7 +411,7 @@ async fn a_broken_submission_scores_zero_without_running() {
 
     let problem = Problem::load(&archive).expect("failed to load the problem");
     let outcome = pipeline(permissive_seccomp())
-        .judge_problem(&problem, "C", &fixture("broken.c.invalid"))
+        .judge_problem(&problem, "C", BROKEN_C)
         .await
         .expect("the problem run failed");
 
@@ -447,30 +428,12 @@ async fn a_source_code_language_checks_and_runs_the_source() {
     }
 
     let dir = TempDir::new().expect("failed to create the problem directory");
+    let problem_toml = PROBLEM_SINGLE;
     let archive = write_archive(
         &dir,
         "problem.tar.zst",
         &[
-            (
-                "problem.toml",
-                r#"
-score = 100
-
-[judge]
-judgeType = "classic"
-
-[resourceLimits]
-time = 1000
-memory = 256
-
-[task]
-taskType = "simple"
-
-[[task.cases]]
-input = "1.in"
-answer = "1.ans"
-"#,
-            ),
+            ("problem.toml", problem_toml),
             ("1.in", "rsjudge\n"),
             ("1.ans", "hello, rsjudge\n"),
         ],
@@ -495,30 +458,12 @@ answer = "1.ans"
 #[tokio::test]
 async fn a_byte_code_language_compiles_then_runs_the_runtime() {
     let dir = TempDir::new().expect("failed to create the problem directory");
+    let problem_toml = PROBLEM_SINGLE;
     let archive = write_archive(
         &dir,
         "problem.tar.zst",
         &[
-            (
-                "problem.toml",
-                r#"
-score = 100
-
-[judge]
-judgeType = "classic"
-
-[resourceLimits]
-time = 1000
-memory = 256
-
-[task]
-taskType = "simple"
-
-[[task.cases]]
-input = "1.in"
-answer = "1.ans"
-"#,
-            ),
+            ("problem.toml", problem_toml),
             ("1.in", "rsjudge\n"),
             ("1.ans", "rsjudge\n"),
         ],
@@ -559,33 +504,11 @@ allow_exec = ["/usr/bin/cat"]
 #[tokio::test]
 async fn a_missing_runtime_is_a_configuration_error() {
     let dir = TempDir::new().expect("failed to create the problem directory");
+    let problem_toml = PROBLEM_SINGLE;
     let archive = write_archive(
         &dir,
         "problem.tar.zst",
-        &[
-            (
-                "problem.toml",
-                r#"
-score = 100
-
-[judge]
-judgeType = "classic"
-
-[resourceLimits]
-time = 1000
-memory = 256
-
-[task]
-taskType = "simple"
-
-[[task.cases]]
-input = "1.in"
-answer = "1.ans"
-"#,
-            ),
-            ("1.in", ""),
-            ("1.ans", ""),
-        ],
+        &[("problem.toml", problem_toml), ("1.in", ""), ("1.ans", "")],
     );
 
     let mut executors = executors();
@@ -612,4 +535,124 @@ command = "/usr/bin/rsjudge-missing-runtime-xyz {src_file}"
         matches!(error, PipelineError::MissingRuntime { .. }),
         "the pipeline returned another error: {error}"
     );
+}
+
+#[tokio::test]
+async fn compile_and_execute_environment_is_injected() {
+    let mut executors = executors();
+    let def: LanguageDef = toml::from_str(
+        r#"
+exec_type = "byte_code"
+src_extension = "txt"
+out_extension = "sh"
+env = { STAGE = "language" }
+
+[compile]
+command = "/bin/sh -c 'printf \"%s:%s\" \"$STAGE\" \"$COMPILE_FLAG\" > {out_file}'"
+env = { STAGE = "compile", COMPILE_FLAG = "{tmp_dir}" }
+
+[execute]
+command = "/bin/sh -c 'printf \"%s \" \"$STAGE\"; IFS= read -r line < {out_file}; printf \"%s\" \"$line\"'"
+env = { STAGE = "execute" }
+"#,
+    )
+    .expect("invalid language definition");
+    executors.insert("EnvTest".to_owned(), def);
+
+    let mut request = request(String::new());
+    request.language = "EnvTest".to_owned();
+
+    let outcome = Pipeline::new(executors, permissive_seccomp(), permissive_landlock())
+        .with_compile_timeout(COMPILE_TIMEOUT)
+        .run(request)
+        .await
+        .expect("the pipeline failed");
+
+    assert_eq!(outcome.verdict, Verdict::Accepted);
+    let execution = outcome.execution.expect("no execution report");
+    let mut parts = execution.stdout.splitn(2, ' ');
+    assert_eq!(parts.next(), Some("execute"));
+    let compiled = parts.next().expect("no compile environment");
+    let (stage, tmp) = compiled.split_once(':').expect("no compile stage");
+    assert_eq!(stage, "compile");
+    assert!(tmp.starts_with('/'), "the path was not rendered: {tmp}");
+}
+
+#[tokio::test]
+async fn a_rejected_source_reports_a_compile_error_without_pattern_details() {
+    let mut executors = executors();
+    let def: LanguageDef = toml::from_str(
+        r#"
+exec_type = "source_code"
+src_extension = "txt"
+reject = ['^\s*#\s*:\s*property']
+
+[execute]
+command = "/bin/cat {src_file}"
+"#,
+    )
+    .expect("invalid language definition");
+    executors.insert("RejectTest".to_owned(), def);
+
+    let mut request = request("#:property PublishAot=true\n".to_owned());
+    request.language = "RejectTest".to_owned();
+
+    let outcome = Pipeline::new(executors, permissive_seccomp(), permissive_landlock())
+        .with_compile_timeout(COMPILE_TIMEOUT)
+        .run(request)
+        .await
+        .expect("the pipeline failed");
+
+    assert_eq!(outcome.verdict, Verdict::CompileError);
+    let compile = outcome.compile.expect("no compile report");
+    assert!(!compile.success);
+    assert_eq!(compile.stderr, "code violation");
+    assert!(outcome.execution.is_none());
+}
+
+#[tokio::test]
+async fn a_csharp_submission_compiles_with_dotnet_and_runs() {
+    if !dotnet_available() {
+        eprintln!("skipping: dotnet is not available");
+        return;
+    }
+
+    let mut request = request(HELLO_CS.to_owned());
+    request.language = "C#".to_owned();
+    request.stdin = Some("rsjudge\n".to_owned());
+    // The .NET runtime reserves a large virtual address space at startup.
+    request.memory_limit = None;
+
+    let outcome = Pipeline::new(executors(), permissive_seccomp(), permissive_landlock())
+        .with_compile_timeout(Duration::from_secs(120))
+        .run(request)
+        .await
+        .expect("the pipeline failed");
+
+    assert_eq!(
+        outcome.verdict,
+        Verdict::Accepted,
+        "compile: {:?}",
+        outcome.compile
+    );
+    let execution = outcome.execution.expect("no execution report");
+    assert_eq!(execution.stdout, "hello, rsjudge\n");
+}
+
+#[tokio::test]
+async fn a_csharp_directive_line_is_rejected_before_compilation() {
+    let mut request = request("#:property PublishAot=true\nusing System;\n".to_owned());
+    request.language = "C#".to_owned();
+
+    let outcome = Pipeline::new(executors(), permissive_seccomp(), permissive_landlock())
+        .with_compile_timeout(COMPILE_TIMEOUT)
+        .run(request)
+        .await
+        .expect("the pipeline failed");
+
+    assert_eq!(outcome.verdict, Verdict::CompileError);
+    let compile = outcome.compile.expect("no compile report");
+    assert!(!compile.success);
+    assert_eq!(compile.stderr, "code violation");
+    assert!(outcome.execution.is_none());
 }

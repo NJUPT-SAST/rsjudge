@@ -8,10 +8,10 @@
 
 [build]
 [[build.allow]]
-paths = ["/usr", "/lib", "/lib64", "/etc", "/opt"]
+paths = ["/usr", "/lib", "/lib64", "/etc", "/opt", "/proc", "/sys", "/dev"]
 access = ["read"]
 
 [run]
 [[run.allow]]
-paths = ["/usr", "/lib", "/lib64", "/etc", "/opt"]
+paths = ["/usr", "/lib", "/lib64", "/etc", "/opt", "/proc"]
 access = ["read"]
