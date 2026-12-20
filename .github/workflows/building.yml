@@ -258,7 +258,7 @@ jobs:
           path: target/debian/*.deb
   pkg-rpm:
     runs-on: ubuntu-latest
-    container: fedora:41
+    container: fedora:latest
     steps:
       - name: Install dependencies
         run: |
