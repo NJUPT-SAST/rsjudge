@@ -22,8 +22,8 @@ log.workspace = true
 prost = "0.14.6"
 tokio = { workspace = true, features = ["net"] }
 tokio-stream = "0.1.19"
-tonic = "0.14.9"
-tonic-prost = "0.14.9"
+tonic = "0.14.11"
+tonic-prost = "0.14.11"
 
 # Optional dependencies
 rsjudge-traits = { workspace = true, optional = true }
@@ -37,7 +37,7 @@ tokio = { workspace = true, features = [
     "rt-multi-thread",
     "process",
 ] }
-tonic-prost-build = "0.14.9"
+tonic-prost-build = "0.14.11"
 
 [features]
 serde = ["dep:rsjudge-traits", "dep:serde"]

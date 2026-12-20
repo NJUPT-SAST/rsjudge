@@ -26,8 +26,8 @@ rust-version = "1.98"
 log = "0.4.35"
 rsjudge-traits = { path = "crates/rsjudge-traits", version = "0.1.0" }
 rsjudge-utils = { path = "crates/rsjudge-utils", version = "0.1.0" }
-serde = { version = "1.0.229", features = ["derive"] }
-tokio = "1.54.1"
+serde = { version = "1.0.230", features = ["derive"] }
+tokio = "1.54.2"
 
 [package]
 name = "rsjudge"
@@ -54,10 +54,10 @@ rsjudge-rest = { path = "crates/rsjudge-rest", version = "0.1.0", optional = tru
 
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
-env_logger = { version = "0.11.12", default-features = false, features = [
+env_logger = { version = "0.11.13", default-features = false, features = [
     "auto-color",
 ] }
-jiff = { version = "1.1.0", default-features = false, features = [
+jiff = { version = "1.1.1", default-features = false, features = [
     "std",
     "tz-system",
 ] }

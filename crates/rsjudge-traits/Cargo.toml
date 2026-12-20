@@ -10,7 +10,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-indexmap = { version = "2.14.2", features = ["serde"] }
+indexmap = { version = "2.15.0", features = ["serde"] }
 regex = "1.13.2"
 serde.workspace = true
 # Unused: Judger hands back std::process::Output rather than a tokio type.
