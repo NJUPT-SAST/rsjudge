@@ -46,6 +46,7 @@ mod render;
 mod workspace;
 
 use std::collections::HashMap;
+use std::env::var_os;
 use std::num::NonZeroU64;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
@@ -53,7 +54,7 @@ use std::time::{Duration, Instant};
 
 use nix::sys::signal::Signal;
 use rsjudge_runner::landlock::{expand_pattern, interpreter_of};
-use rsjudge_runner::user::{self, home_dir};
+use rsjudge_runner::user::{builder, home_dir, runner};
 use rsjudge_runner::{
     Access, Grant, Handler, LandlockConfig, LandlockSandbox, PhasePolicy, SeccompConfig,
     WithSeccomp,
@@ -61,9 +62,14 @@ use rsjudge_runner::{
 use rsjudge_traits::language::config::{CommandDef, ExecType, LanguageDef};
 use rsjudge_traits::language::option::LanguageOption;
 use rsjudge_traits::resource::ResourceLimit;
+use shell_words::split;
+use tokio::fs::{File, canonicalize, metadata, read};
+use tokio::process::Command as TokioCommand;
+use tokio::task::spawn_blocking;
+use tokio::time::timeout;
 
 pub use self::error::PipelineError;
-use self::execute::{RunOutput, RunSpec};
+use self::execute::{RunOutput, RunSpec, run, usage_of};
 pub use self::problem::{
     Problem, ProblemCase, ProblemError, ProblemLimits, ProblemSubtask, ProblemTask,
 };
@@ -474,13 +480,12 @@ impl Pipeline {
         index: usize,
         limits: ProblemLimits,
     ) -> Result<CaseResult, PipelineError> {
-        let input =
-            tokio::fs::read(&case.input)
-                .await
-                .map_err(|source| PipelineError::ProblemIo {
-                    path: case.input.clone(),
-                    source,
-                })?;
+        let input = read(&case.input)
+            .await
+            .map_err(|source| PipelineError::ProblemIo {
+                path: case.input.clone(),
+                source,
+            })?;
         let label = format!("case-{index}");
         let execution = self
             .execute_case(compiled, Some(&input), limits, &label)
@@ -551,9 +556,9 @@ impl Pipeline {
             env: compiled.run_env.clone(),
         };
 
-        let output = execute::run(spec).await?;
+        let output = run(spec).await?;
 
-        let (cpu_time_ms, max_rss_kb) = execute::usage_of(&output);
+        let (cpu_time_ms, max_rss_kb) = usage_of(&output);
         let verdict = verdict_of(&output, limits.memory);
         let report = ExecutionReport {
             exit_code: output.exit.status.code(),
@@ -575,20 +580,18 @@ impl Pipeline {
 
     /// Compare the raw output of a case with its answer.
     async fn compare(&self, output: &Path, answer: &Path) -> Result<Verdict, PipelineError> {
-        let out =
-            tokio::fs::File::open(output)
-                .await
-                .map_err(|source| PipelineError::ProblemIo {
-                    path: output.to_owned(),
-                    source,
-                })?;
-        let ans =
-            tokio::fs::File::open(answer)
-                .await
-                .map_err(|source| PipelineError::ProblemIo {
-                    path: answer.to_owned(),
-                    source,
-                })?;
+        let out = File::open(output)
+            .await
+            .map_err(|source| PipelineError::ProblemIo {
+                path: output.to_owned(),
+                source,
+            })?;
+        let ans = File::open(answer)
+            .await
+            .map_err(|source| PipelineError::ProblemIo {
+                path: answer.to_owned(),
+                source,
+            })?;
 
         let result = DefaultComparer::common()
             .compare(out, ans)
@@ -616,14 +619,14 @@ impl Pipeline {
     ) -> Result<CompileReport, PipelineError> {
         let start = Instant::now();
 
-        let mut command = tokio::process::Command::new("/bin/sh");
+        let mut command = TokioCommand::new("/bin/sh");
         command.arg("-c").arg(script).current_dir(workspace.path());
         for (key, value) in env {
             command.env(key, value);
         }
         command.with_seccomp(Handler::landlock_only(landlock));
 
-        let output = tokio::time::timeout(self.compile_timeout, command.output()).await;
+        let output = timeout(self.compile_timeout, command.output()).await;
 
         let output = match output {
             Err(_) => return Err(PipelineError::CompileTimeout(self.compile_timeout)),
@@ -678,7 +681,7 @@ async fn build_landlock(
 ) -> Result<LandlockSandbox, PipelineError> {
     let mut grants: Vec<Grant> = phase.grants().collect();
 
-    let workspace = tokio::fs::canonicalize(workspace).await?;
+    let workspace = canonicalize(workspace).await?;
     let mut workspace_access = vec![Access::Read];
     if writable_workspace {
         workspace_access.extend([Access::Write, Access::Create, Access::Remove]);
@@ -699,11 +702,12 @@ async fn build_landlock(
     executables.extend(programs.iter().cloned());
 
     for executable in executables {
-        let canonical = tokio::fs::canonicalize(&executable).await.map_err(|_| {
-            PipelineError::MissingRuntime {
-                program: executable.display().to_string(),
-            }
-        })?;
+        let canonical =
+            canonicalize(&executable)
+                .await
+                .map_err(|_| PipelineError::MissingRuntime {
+                    program: executable.display().to_string(),
+                })?;
         grants.push(Grant {
             path: canonical.clone(),
             access: vec![Access::Execute, Access::Read],
@@ -719,7 +723,7 @@ async fn build_landlock(
     for pattern in allow_exec {
         let expanded = expand_pattern(pattern, home.as_deref()).await?;
         for executable in expanded {
-            let Ok(canonical) = tokio::fs::canonicalize(&executable).await else {
+            let Ok(canonical) = canonicalize(&executable).await else {
                 // A missing allow-list helper is skipped: it may be optional or
                 // installed under another toolchain layout.
                 continue;
@@ -740,11 +744,9 @@ async fn build_landlock(
         }
     }
 
-    Ok(
-        tokio::task::spawn_blocking(move || LandlockSandbox::prepare(&grants))
-            .await
-            .map_err(|err| PipelineError::Task(err.to_string()))??,
-    )
+    Ok(spawn_blocking(move || LandlockSandbox::prepare(&grants))
+        .await
+        .map_err(|err| PipelineError::Task(err.to_string()))??)
 }
 
 /// Render the execute template of `def` and split it into a program and its
@@ -762,7 +764,7 @@ async fn execute_command(
         }
     })?;
 
-    let mut parts = shell_words::split(&command).map_err(|err| PipelineError::Render {
+    let mut parts = split(&command).map_err(|err| PipelineError::Render {
         step: "execute",
         message: err.to_string(),
     })?;
@@ -887,7 +889,7 @@ fn verdict_of(output: &RunOutput, memory_limit: Option<NonZeroU64>) -> Verdict {
 
 /// Read a file the run wrote, replacing invalid UTF-8 instead of failing.
 async fn read_lossy(path: &Path) -> String {
-    tokio::fs::read(path).await.map_or_else(
+    read(path).await.map_or_else(
         |_| String::new(),
         |bytes| String::from_utf8_lossy(&bytes).into_owned(),
     )
@@ -895,7 +897,7 @@ async fn read_lossy(path: &Path) -> String {
 
 /// Whether `path` is a regular file, without blocking the runtime.
 async fn is_file(path: &Path) -> bool {
-    tokio::fs::metadata(path)
+    metadata(path)
         .await
         .is_ok_and(|metadata| metadata.is_file())
 }
@@ -913,13 +915,13 @@ enum ExecUser {
 /// not present in the local user database.
 fn home_for(user: ExecUser) -> Option<PathBuf> {
     let account = match user {
-        ExecUser::Builder => user::builder().ok(),
-        ExecUser::Runner => user::runner().ok(),
+        ExecUser::Builder => builder().ok(),
+        ExecUser::Runner => runner().ok(),
     };
 
     account
         .and_then(home_dir)
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .or_else(|| var_os("HOME").map(PathBuf::from))
 }
 
 /// Convert a duration to whole milliseconds, saturating on overflow.

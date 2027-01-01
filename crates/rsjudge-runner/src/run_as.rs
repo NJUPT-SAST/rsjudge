@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::io::{self, ErrorKind};
 use std::os::unix::process::CommandExt as _;
 use std::process::Command as StdCommand;
 
 use capctl::Cap;
+use capctl::caps::bounding;
 #[cfg(not(feature = "setgroups"))]
 use nix::unistd::{Gid, setgroups};
 use rsjudge_utils::log_if_error;
@@ -25,19 +27,19 @@ use crate::utils::cap_handle::CapHandle;
 /// temporarily for the duration of this hook via [`CapHandle`] and reclaimed
 /// afterwards.
 fn register_drop_bounding_caps(cmd: &mut StdCommand) -> Result<()> {
-    let drop = move || -> std::io::Result<()> {
+    let drop = move || -> io::Result<()> {
         // Raise CAP_SETPCAP for the duration of the bounding-set cleanup.
         let _handle = CapHandle::new(Cap::SETPCAP)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+            .map_err(|e| io::Error::new(ErrorKind::PermissionDenied, e))?;
 
         // Drop every capability capctl knows about.
         for cap in Cap::iter() {
-            if capctl::caps::bounding::read(cap) == Some(true) {
-                capctl::caps::bounding::drop(cap).map_err(std::io::Error::other)?;
+            if bounding::read(cap) == Some(true) {
+                bounding::drop(cap).map_err(io::Error::other)?;
             }
         }
         // Drop any capabilities newer than this version of capctl.
-        capctl::caps::bounding::clear_unknown().map_err(std::io::Error::other)?;
+        bounding::clear_unknown().map_err(io::Error::other)?;
 
         Ok(())
     };
@@ -72,8 +74,6 @@ fn register_set_groups(cmd: &mut StdCommand, groups: &[u32]) {
         let groups: Vec<_> = groups.iter().map(|&g| Gid::from_raw(g)).collect();
 
         let set_groups = move || {
-            use std::io::{self, ErrorKind};
-
             CapHandle::new(Cap::SETGID)
                 .map_err(|e| io::Error::new(ErrorKind::PermissionDenied, e))?;
             log_if_error!(setgroups(&groups))?;

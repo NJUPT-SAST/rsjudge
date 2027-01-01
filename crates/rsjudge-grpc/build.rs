@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::env;
+use std::env::var_os;
 use std::io::BufRead;
 use std::path::PathBuf;
 
@@ -17,7 +17,7 @@ use tonic_prost_build::configure;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let proto_out_dir = {
-        let mut out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+        let mut out_dir = PathBuf::from(var_os("OUT_DIR").unwrap());
         out_dir.push("proto");
         out_dir
     };

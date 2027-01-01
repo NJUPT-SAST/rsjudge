@@ -8,6 +8,8 @@
 //! the scores the configuration leaves open and checks that every referenced
 //! file exists.
 
+use std::fmt::Display;
+use std::io;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -15,10 +17,11 @@ use std::time::Duration;
 use async_compression::tokio::bufread::ZstdDecoder;
 use async_tempfile::TempDir;
 use tar_codec::extract::{ExtractPolicy, SymlinkPolicy};
-use tar_codec::{Archive as _, TarArchive};
+use tar_codec::{Archive as _, ExtractError, ExtractPolicyViolation, TarArchive};
 use thiserror::Error;
-use tokio::fs::File;
+use tokio::fs::{File, metadata, read_to_string};
 use tokio::io::BufReader;
+use toml::from_str;
 
 use crate::judger::request::cases::{CasesConfig, JudgeType, ResourceLimits, TaskType};
 
@@ -104,7 +107,7 @@ pub enum ProblemError {
 
         /// The underlying I/O error.
         #[source]
-        source: std::io::Error,
+        source: io::Error,
     },
 
     /// The problem configuration file cannot be parsed.
@@ -126,7 +129,7 @@ pub enum ProblemError {
 
         /// The underlying I/O error.
         #[source]
-        source: std::io::Error,
+        source: io::Error,
     },
 
     /// The problem configuration is inconsistent.
@@ -163,7 +166,7 @@ impl Problem {
 
         let config_path = dir.dir_path().join("problem.toml");
 
-        if !tokio::fs::metadata(&config_path)
+        if !metadata(&config_path)
             .await
             .is_ok_and(|metadata| metadata.is_file())
         {
@@ -173,13 +176,13 @@ impl Problem {
             ));
         }
 
-        let text = tokio::fs::read_to_string(&config_path)
+        let text = read_to_string(&config_path)
             .await
             .map_err(|source| ProblemError::Read {
                 path: config_path.clone(),
                 source,
             })?;
-        let config = toml::from_str(&text).map_err(|source| ProblemError::Parse {
+        let config = from_str(&text).map_err(|source| ProblemError::Parse {
             path: config_path,
             source,
         })?;
@@ -355,16 +358,9 @@ async fn extract_archive(path: &Path, dest: &Path) -> Result<(), ProblemError> {
 }
 
 /// Map an extraction error to the [`ProblemError`] the loader reports.
-fn extract_error<E: std::fmt::Display>(
-    path: &Path,
-    error: tar_codec::ExtractError<E>,
-) -> ProblemError {
-    use tar_codec::{ExtractError, ExtractPolicyViolation};
-
+fn extract_error<E: Display>(path: &Path, error: ExtractError<E>) -> ProblemError {
     match error {
-        ExtractError::Archive(source) => {
-            archive_error(path, std::io::Error::other(source.to_string()))
-        }
+        ExtractError::Archive(source) => archive_error(path, io::Error::other(source.to_string())),
         ExtractError::PolicyViolation { violation, .. } => match violation {
             ExtractPolicyViolation::SymbolicLink | ExtractPolicyViolation::HardLink => {
                 ProblemError::Invalid(format!(
@@ -401,22 +397,20 @@ fn extract_error<E: std::fmt::Display>(
             path.display()
         )),
         ExtractError::Filesystem { source, .. } => archive_error(path, source),
-        ExtractError::BlockingTask(join) => {
-            archive_error(path, std::io::Error::other(join.to_string()))
-        }
+        ExtractError::BlockingTask(join) => archive_error(path, io::Error::other(join.to_string())),
     }
 }
 
 /// Convert an `async-tempfile` error into the underlying I/O error.
-fn tempfile_error(error: async_tempfile::Error) -> std::io::Error {
+fn tempfile_error(error: async_tempfile::Error) -> io::Error {
     match error {
         async_tempfile::Error::Io(source) => source,
-        other => std::io::Error::other(other),
+        other => io::Error::other(other),
     }
 }
 
 /// Build an archive error for `path`.
-fn archive_error(path: &Path, source: std::io::Error) -> ProblemError {
+fn archive_error(path: &Path, source: io::Error) -> ProblemError {
     ProblemError::Archive {
         path: path.to_owned(),
         source,
@@ -446,7 +440,7 @@ async fn check_file(dir: &Path, path: &Path, what: &str) -> Result<PathBuf, Prob
         dir.join(path)
     };
 
-    if !tokio::fs::metadata(&resolved)
+    if !metadata(&resolved)
         .await
         .is_ok_and(|metadata| metadata.is_file())
     {
@@ -512,6 +506,7 @@ mod tests {
     use std::path::PathBuf;
 
     use tempfile::TempDir;
+    use tokio::fs::{File, read_to_string, write};
     use toml::from_str;
     use zstd::stream::write::Encoder;
 
@@ -519,13 +514,13 @@ mod tests {
     use crate::judger::request::cases::CasesConfig;
 
     async fn touch(dir: &TempDir, name: &str) {
-        tokio::fs::write(dir.path().join(name), "")
+        write(dir.path().join(name), "")
             .await
             .expect("failed to write a case file");
     }
 
     async fn load(dir: &TempDir) -> Result<Problem, ProblemError> {
-        let text = tokio::fs::read_to_string(dir.path().join("problem.toml"))
+        let text = read_to_string(dir.path().join("problem.toml"))
             .await
             .expect("failed to read the problem config");
         let config: CasesConfig = from_str(&text).expect("failed to parse the problem config");
@@ -538,7 +533,7 @@ mod tests {
     }
 
     async fn write_config(dir: &TempDir, config: &str) {
-        tokio::fs::write(dir.path().join("problem.toml"), config)
+        write(dir.path().join("problem.toml"), config)
             .await
             .expect("failed to write the config");
     }
@@ -573,7 +568,7 @@ answer = "2.ans"
 
     async fn write_archive_files(dir: &TempDir, files: &[(&str, &str)]) -> PathBuf {
         let path = dir.path().join("problem.tar.zst");
-        let file = tokio::fs::File::create(&path)
+        let file = File::create(&path)
             .await
             .expect("failed to create the problem archive")
             .into_std()
@@ -628,7 +623,7 @@ answer = "2.ans"
 
     async fn write_raw_archive(dir: &TempDir, entries: &[(&str, u8, &[u8], &str)]) -> PathBuf {
         let path = dir.path().join("problem.tar.zst");
-        let file = tokio::fs::File::create(&path)
+        let file = File::create(&path)
             .await
             .expect("failed to create the problem archive")
             .into_std()

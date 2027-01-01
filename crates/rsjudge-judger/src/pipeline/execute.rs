@@ -13,7 +13,10 @@ use rsjudge_runner::utils::resources::register_resource_limit;
 use rsjudge_runner::utils::resources::rusage::{ResourceUsage, WaitForResourceUsage as _};
 use rsjudge_runner::{CapSet, Handler, LandlockSandbox, SeccompConfig, SeccompFilter, WithSeccomp};
 use rsjudge_traits::resource::ResourceLimit;
+use tokio::fs::File;
 use tokio::process::Command;
+use tokio::task::spawn_blocking;
+use tokio::time::{Instant as TokioInstant, timeout, timeout_at};
 
 use crate::pipeline::error::PipelineError;
 
@@ -94,23 +97,16 @@ pub struct RunOutput {
 /// spawned, or when waiting for it fails.
 pub async fn run(spec: RunSpec) -> Result<RunOutput, PipelineError> {
     let seccomp = spec.seccomp.clone();
-    let filter =
-        tokio::task::spawn_blocking(move || SeccompFilter::from_config(&seccomp, &CapSet::empty()))
-            .await
-            .map_err(|err| PipelineError::Task(err.to_string()))??;
+    let filter = spawn_blocking(move || SeccompFilter::from_config(&seccomp, &CapSet::empty()))
+        .await
+        .map_err(|err| PipelineError::Task(err.to_string()))??;
 
     let stdin = match &spec.stdin {
-        Some(path) => Stdio::from(tokio::fs::File::open(path).await?.into_std().await),
+        Some(path) => Stdio::from(File::open(path).await?.into_std().await),
         None => Stdio::null(),
     };
-    let stdout = tokio::fs::File::create(&spec.stdout)
-        .await?
-        .into_std()
-        .await;
-    let stderr = tokio::fs::File::create(&spec.stderr)
-        .await?
-        .into_std()
-        .await;
+    let stdout = File::create(&spec.stdout).await?.into_std().await;
+    let stderr = File::create(&spec.stderr).await?.into_std().await;
 
     let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args)
@@ -144,14 +140,14 @@ pub async fn run(spec: RunSpec) -> Result<RunOutput, PipelineError> {
     let mut timed_out = false;
 
     let (status, usage) = if let Some(limit) = spec.elapsed_limit {
-        let deadline = tokio::time::Instant::from_std(start + limit);
-        match tokio::time::timeout_at(deadline, child.wait_for_resource_usage()).await {
+        let deadline = TokioInstant::from_std(start + limit);
+        match timeout_at(deadline, child.wait_for_resource_usage()).await {
             Ok(result) => result?,
             Err(_) => {
                 let _ = killpg(pid, Signal::SIGKILL);
                 timed_out = true;
 
-                match tokio::time::timeout(KILL_GRACE, child.wait_for_resource_usage()).await {
+                match timeout(KILL_GRACE, child.wait_for_resource_usage()).await {
                     Ok(result) => result?,
                     Err(_) => {
                         return Err(PipelineError::Task(

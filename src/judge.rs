@@ -10,6 +10,8 @@ use rsjudge_judger::pipeline::{
     CaseOutcome, CompileReport, ExecutionReport, Pipeline, Problem, ProblemOutcome, RunRequest,
     Verdict,
 };
+use serde_json::to_string_pretty;
+use tokio::fs::read_to_string;
 
 use crate::cli::{JudgeArgs, RunArgs};
 use crate::config::Config;
@@ -35,7 +37,7 @@ fn memory_limit(value: Option<u64>) -> Option<NonZeroU64> {
 /// that fails to compile, exits non-zero or produces a wrong output is
 /// reported, not returned as an error.
 pub async fn judge(config: &Config, args: &JudgeArgs) -> anyhow::Result<()> {
-    let source = tokio::fs::read_to_string(&args.source)
+    let source = read_to_string(&args.source)
         .await
         .with_context(|| format!("cannot read the source at {}", args.source.display()))?;
     let problem = Problem::load(&args.problem)
@@ -66,12 +68,12 @@ pub async fn judge(config: &Config, args: &JudgeArgs) -> anyhow::Result<()> {
 /// pipeline cannot run the submission at all. A submission that fails to
 /// compile or exits non-zero is reported, not returned as an error.
 pub async fn run(config: &Config, args: &RunArgs) -> anyhow::Result<()> {
-    let source = tokio::fs::read_to_string(&args.source)
+    let source = read_to_string(&args.source)
         .await
         .with_context(|| format!("cannot read the source at {}", args.source.display()))?;
     let stdin = match &args.stdin {
         Some(path) => Some(
-            tokio::fs::read_to_string(path)
+            read_to_string(path)
                 .await
                 .with_context(|| format!("cannot read the input at {}", path.display()))?,
         ),
@@ -103,7 +105,7 @@ pub async fn run(config: &Config, args: &RunArgs) -> anyhow::Result<()> {
 #[allow(clippy::print_stdout)]
 fn print(outcome: &CaseOutcome, json: bool) -> anyhow::Result<()> {
     if json {
-        println!("{}", serde_json::to_string_pretty(outcome)?);
+        println!("{}", to_string_pretty(outcome)?);
         return Ok(());
     }
 
@@ -125,7 +127,7 @@ fn print(outcome: &CaseOutcome, json: bool) -> anyhow::Result<()> {
 #[allow(clippy::print_stdout)]
 fn print_problem(outcome: &ProblemOutcome, json: bool) -> anyhow::Result<()> {
     if json {
-        println!("{}", serde_json::to_string_pretty(outcome)?);
+        println!("{}", to_string_pretty(outcome)?);
         return Ok(());
     }
 

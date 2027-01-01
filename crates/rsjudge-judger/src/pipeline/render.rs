@@ -18,6 +18,7 @@ use std::path::Path;
 
 use rsjudge_traits::language::config::LanguageDef;
 use rsjudge_traits::language::option::LanguageOption;
+use shell_words::quote;
 
 /// The paths a command template may refer to.
 #[derive(Debug, Clone, Copy)]
@@ -117,7 +118,7 @@ fn resolve(
 
     let path = path.to_string_lossy();
     if quote_paths {
-        Ok(shell_words::quote(path.as_ref()).into_owned())
+        Ok(quote(path.as_ref()).into_owned())
     } else {
         Ok(path.into_owned())
     }

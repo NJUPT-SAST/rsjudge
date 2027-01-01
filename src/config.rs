@@ -13,6 +13,8 @@ use rsjudge_rest::config::RestConfig;
 use rsjudge_runner::{LandlockConfig, SeccompConfig};
 use rsjudge_traits::language::config::LanguageDef;
 use serde::{Deserialize, Serialize};
+use tokio::fs::read;
+use toml::from_slice;
 
 /// Top-level configuration aggregate.
 ///
@@ -62,42 +64,42 @@ impl Config {
         let seccomp_path = dir.join("seccomp.toml");
         let landlock_path = dir.join("landlock.toml");
 
-        let executors_bytes = tokio::fs::read(&executors_path).await.with_context(|| {
+        let executors_bytes = read(&executors_path).await.with_context(|| {
             format!(
                 "Cannot read executor config at {}",
                 executors_path.display()
             )
         })?;
-        let services_bytes = tokio::fs::read(&services_path).await.with_context(|| {
+        let services_bytes = read(&services_path).await.with_context(|| {
             format!("Cannot read services config at {}", services_path.display())
         })?;
-        let seccomp_bytes = tokio::fs::read(&seccomp_path)
+        let seccomp_bytes = read(&seccomp_path)
             .await
             .with_context(|| format!("Cannot read seccomp config at {}", seccomp_path.display()))?;
-        let landlock_bytes = tokio::fs::read(&landlock_path).await.with_context(|| {
+        let landlock_bytes = read(&landlock_path).await.with_context(|| {
             format!("Cannot read landlock config at {}", landlock_path.display())
         })?;
 
-        let executors: HashMap<String, LanguageDef> = toml::from_slice(&executors_bytes)
-            .with_context(|| {
+        let executors: HashMap<String, LanguageDef> =
+            from_slice(&executors_bytes).with_context(|| {
                 format!(
                     "Failed to parse executor config at {}",
                     executors_path.display()
                 )
             })?;
-        let services: Services = toml::from_slice(&services_bytes).with_context(|| {
+        let services: Services = from_slice(&services_bytes).with_context(|| {
             format!(
                 "Failed to parse services config at {}",
                 services_path.display()
             )
         })?;
-        let seccomp: SeccompConfig = toml::from_slice(&seccomp_bytes).with_context(|| {
+        let seccomp: SeccompConfig = from_slice(&seccomp_bytes).with_context(|| {
             format!(
                 "Failed to parse seccomp config at {}",
                 seccomp_path.display()
             )
         })?;
-        let landlock: LandlockConfig = toml::from_slice(&landlock_bytes).with_context(|| {
+        let landlock: LandlockConfig = from_slice(&landlock_bytes).with_context(|| {
             format!(
                 "Failed to parse landlock config at {}",
                 landlock_path.display()
