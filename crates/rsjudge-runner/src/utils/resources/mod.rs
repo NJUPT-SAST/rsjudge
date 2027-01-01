@@ -180,6 +180,7 @@ impl ChildWithDeadline {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::time::{Duration, Instant};
 
     use rsjudge_traits::resource::ResourceLimit;
@@ -211,6 +212,6 @@ mod tests {
         dbg!(elapsed);
 
         assert!(elapsed < Duration::from_secs_f32(1.52));
-        assert!(matches!(error, Error::TimeLimitExceeded(..)));
+        assert_matches!(error, Error::TimeLimitExceeded(..));
     }
 }

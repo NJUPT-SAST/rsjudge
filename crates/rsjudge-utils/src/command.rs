@@ -126,6 +126,7 @@ pub async fn check_output(cmd: &mut Command) -> Result<Output, ExecutionError> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
 
     use tokio::process::Command;
 
@@ -153,7 +154,7 @@ mod tests {
 
         dbg!(&err);
 
-        assert!(matches!(err, ExecutionError::NonZeroExitStatus { .. }));
+        assert_matches!(err, ExecutionError::NonZeroExitStatus { .. });
 
         let code = err.exit_status().and_then(|status| status.code());
 
