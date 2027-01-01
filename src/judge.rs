@@ -39,6 +39,7 @@ pub async fn judge(config: &Config, args: &JudgeArgs) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("cannot read the source at {}", args.source.display()))?;
     let problem = Problem::load(&args.problem)
+        .await
         .with_context(|| format!("cannot load the problem at {}", args.problem.display()))?;
 
     let pipeline = Pipeline::new(
@@ -48,7 +49,9 @@ pub async fn judge(config: &Config, args: &JudgeArgs) -> anyhow::Result<()> {
     );
     let outcome = pipeline
         .judge_problem(&problem, &args.language, &source)
-        .await?;
+        .await;
+    problem.cleanup().await;
+    let outcome = outcome?;
 
     print_problem(&outcome, args.json)?;
 

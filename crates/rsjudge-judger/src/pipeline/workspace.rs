@@ -8,14 +8,16 @@
 //! changing its callers.
 
 use std::io;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
+
+use async_tempfile::{TempDir, TempFile};
+use tokio::io::AsyncWriteExt as _;
 
 /// A run directory, removed when the last handle to it drops.
 #[derive(Debug)]
 pub struct Workspace {
     /// The owned temporary directory.
-    dir: tempfile::TempDir,
+    dir: TempDir,
 }
 
 impl Workspace {
@@ -24,11 +26,12 @@ impl Workspace {
     /// # Errors
     ///
     /// Returns an error when the directory cannot be created.
-    pub fn create() -> io::Result<Self> {
-        let dir = tempfile::Builder::new()
+    pub async fn create() -> io::Result<Self> {
+        let dir = TempDir::builder()
             .prefix("rsjudge-run-")
-            .tempdir()
-            .map_err(io::Error::other)?;
+            .create()
+            .await
+            .map_err(tempfile_error)?;
 
         Ok(Self { dir })
     }
@@ -36,13 +39,13 @@ impl Workspace {
     /// The path of the directory.
     #[must_use]
     pub fn path(&self) -> &Path {
-        self.dir.path()
+        self.dir.dir_path()
     }
 
     /// The path of `name` inside the directory.
     #[must_use]
     pub fn join(&self, name: &str) -> PathBuf {
-        self.dir.path().join(name)
+        self.dir.dir_path().join(name)
     }
 
     /// Write `contents` to `name` inside the directory and report its path.
@@ -50,9 +53,9 @@ impl Workspace {
     /// # Errors
     ///
     /// Returns an error when the file cannot be written.
-    pub fn write(&self, name: &str, contents: impl AsRef<[u8]>) -> io::Result<PathBuf> {
+    pub async fn write(&self, name: &str, contents: impl AsRef<[u8]>) -> io::Result<PathBuf> {
         let path = self.join(name);
-        std::fs::write(&path, contents)?;
+        tokio::fs::write(&path, contents).await?;
 
         Ok(path)
     }
@@ -60,21 +63,25 @@ impl Workspace {
     /// Write `contents` to a freshly named file in the directory and report
     /// its path.
     ///
-    /// The name is random, so concurrent runs do not share a predictable
-    /// source path; `extension` is kept as the suffix when one is given.
+    /// The file uses the naming template `prefix` plus a random name and the
+    /// optional `extension` suffix, so concurrent runs do not share a
+    /// predictable source path.
     ///
     /// # Errors
     ///
     /// Returns an error when the file cannot be created or written.
-    pub fn write_random(
+    pub async fn write_with_template(
         &self,
         prefix: &str,
         extension: Option<&str>,
         contents: impl AsRef<[u8]>,
     ) -> io::Result<PathBuf> {
-        let mut file = self.random_file(prefix, extension)?;
-        file.write_all(contents.as_ref())?;
-        let (_, path) = file.keep().map_err(|err| io::Error::other(err.error))?;
+        let file = self.template_file(prefix, extension).await?;
+        let path = file.file_path().clone();
+        let mut file = file;
+        file.write_all(contents.as_ref()).await?;
+        file.flush().await?;
+        let _ = file.keep();
 
         Ok(path)
     }
@@ -87,65 +94,87 @@ impl Workspace {
     /// # Errors
     ///
     /// Returns an error when the placeholder cannot be created.
-    pub fn random_path(&self, prefix: &str, extension: Option<&str>) -> io::Result<PathBuf> {
-        let file = self.random_file(prefix, extension)?;
-        let path = file.path().to_path_buf();
+    pub async fn random_path(&self, prefix: &str, extension: Option<&str>) -> io::Result<PathBuf> {
+        let file = self.template_file(prefix, extension).await?;
+        let path = file.file_path().clone();
+        file.drop_async().await;
 
         Ok(path)
     }
 
     /// Create a named temporary file inside the directory.
-    fn random_file(
-        &self,
-        prefix: &str,
-        extension: Option<&str>,
-    ) -> io::Result<tempfile::NamedTempFile> {
+    async fn template_file(&self, prefix: &str, extension: Option<&str>) -> io::Result<TempFile> {
         let suffix = extension.map(|extension| format!(".{extension}"));
-        let mut builder = tempfile::Builder::new();
-        builder.prefix(prefix);
+        let mut builder = TempFile::builder();
+        builder = builder.prefix(prefix).dir(self.dir.dir_path());
         if let Some(suffix) = suffix.as_deref() {
-            builder.suffix(suffix);
+            builder = builder.suffix(suffix);
         }
-        builder
-            .tempfile_in(self.dir.path())
-            .map_err(io::Error::other)
+        builder.create().await.map_err(tempfile_error)
+    }
+
+    /// Remove the directory asynchronously.
+    pub async fn cleanup(self) {
+        self.dir.drop_async().await;
+    }
+}
+
+/// Convert an `async-tempfile` error into the `io::Error` the workspace
+/// reports.
+fn tempfile_error(error: async_tempfile::Error) -> io::Error {
+    match error {
+        async_tempfile::Error::Io(source) => source,
+        other => io::Error::other(other),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use tokio::fs;
+
     use super::Workspace;
 
-    #[test]
-    fn random_names_keep_the_extension() {
-        let workspace = Workspace::create().expect("failed to create the workspace");
+    #[tokio::test]
+    async fn random_names_keep_the_extension() {
+        let workspace = Workspace::create()
+            .await
+            .expect("failed to create the workspace");
         let path = workspace
-            .write_random("src-", Some("c"), "int main(void) { return 0; }")
+            .write_with_template("src-", Some("c"), "int main(void) { return 0; }")
+            .await
             .expect("failed to write the source");
         assert!(path.starts_with(workspace.path()));
         assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("c"));
         assert_eq!(
-            std::fs::read_to_string(&path).expect("failed to read the source"),
+            fs::read_to_string(&path)
+                .await
+                .expect("failed to read the source"),
             "int main(void) { return 0; }"
         );
 
         let out = workspace
             .random_path("out-", Some("jar"))
+            .await
             .expect("failed to reserve the artifact path");
         assert_eq!(out.extension().and_then(|ext| ext.to_str()), Some("jar"));
         assert!(!out.exists(), "the placeholder was left behind");
     }
 
-    #[test]
-    fn writes_files_inside_the_directory() {
-        let workspace = Workspace::create().expect("failed to create the workspace");
+    #[tokio::test]
+    async fn writes_files_inside_the_directory() {
+        let workspace = Workspace::create()
+            .await
+            .expect("failed to create the workspace");
         let path = workspace
             .write("source.c", "int main(void) { return 0; }")
+            .await
             .expect("failed to write the source");
 
         assert!(path.starts_with(workspace.path()));
         assert_eq!(
-            std::fs::read_to_string(&path).expect("failed to read the source"),
+            fs::read_to_string(&path)
+                .await
+                .expect("failed to read the source"),
             "int main(void) { return 0; }"
         );
         assert_eq!(workspace.join("source.c"), path);

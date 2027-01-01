@@ -3,29 +3,23 @@
 //! One execution of a compiled program under the sandbox.
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
-use std::process::{Command as StdCommand, ExitStatus, Stdio};
-use std::thread;
+use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::{Signal, killpg};
-use nix::sys::wait::WaitPidFlag;
 use nix::unistd::Pid;
 use rsjudge_runner::utils::resources::register_resource_limit;
-use rsjudge_runner::utils::resources::rusage::{ResourceUsage, wait4};
+use rsjudge_runner::utils::resources::rusage::{ResourceUsage, WaitForResourceUsage as _};
 use rsjudge_runner::{CapSet, Handler, LandlockSandbox, SeccompConfig, SeccompFilter, WithSeccomp};
 use rsjudge_traits::resource::ResourceLimit;
+use tokio::process::Command;
 
 use crate::pipeline::error::PipelineError;
 
-/// How long the wait keeps polling for the exit of a killed child
+/// How long the wait keeps waiting for the exit of a killed child
 /// before it gives up on the process group it no longer controls.
 const KILL_GRACE: Duration = Duration::from_secs(5);
-
-/// How long the wait sleeps between non-blocking checks.
-const POLL_INTERVAL: Duration = Duration::from_millis(2);
 
 /// One execution of a program under the sandbox.
 #[derive(Debug)]
@@ -98,20 +92,32 @@ pub struct RunOutput {
 ///
 /// Returns an error when the filter cannot be built, when the child cannot be
 /// spawned, or when waiting for it fails.
-pub fn run(spec: RunSpec) -> Result<RunOutput, PipelineError> {
-    let filter = SeccompFilter::from_config(&spec.seccomp, &CapSet::empty())?;
+pub async fn run(spec: RunSpec) -> Result<RunOutput, PipelineError> {
+    let seccomp = spec.seccomp.clone();
+    let filter =
+        tokio::task::spawn_blocking(move || SeccompFilter::from_config(&seccomp, &CapSet::empty()))
+            .await
+            .map_err(|err| PipelineError::Task(err.to_string()))??;
 
     let stdin = match &spec.stdin {
-        Some(path) => Stdio::from(File::open(path)?),
+        Some(path) => Stdio::from(tokio::fs::File::open(path).await?.into_std().await),
         None => Stdio::null(),
     };
+    let stdout = tokio::fs::File::create(&spec.stdout)
+        .await?
+        .into_std()
+        .await;
+    let stderr = tokio::fs::File::create(&spec.stderr)
+        .await?
+        .into_std()
+        .await;
 
-    let mut cmd = StdCommand::new(&spec.program);
+    let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args)
         .current_dir(&spec.working_dir)
         .stdin(stdin)
-        .stdout(Stdio::from(File::create(&spec.stdout)?))
-        .stderr(Stdio::from(File::create(&spec.stderr)?));
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr));
     for (key, value) in &spec.env {
         cmd.env(key, value);
     }
@@ -122,52 +128,50 @@ pub fn run(spec: RunSpec) -> Result<RunOutput, PipelineError> {
 
     // The rlimits go in before the sandbox hooks, so the `setrlimit` calls
     // run while the child is still unconstrained.
-    register_resource_limit(&mut cmd, &spec.limits);
+    register_resource_limit(cmd.as_std_mut(), &spec.limits);
     cmd.with_seccomp(Handler::with_landlock(filter, spec.landlock));
 
-    let child = cmd.spawn()?;
-    let pid = Pid::from_raw(
-        i32::try_from(child.id()).map_err(|_| PipelineError::Task("invalid child pid".into()))?,
-    );
     let start = Instant::now();
+    let mut child = cmd.spawn()?;
+    let pid = Pid::from_raw(
+        i32::try_from(
+            child
+                .id()
+                .ok_or_else(|| PipelineError::Task("invalid child pid".into()))?,
+        )
+        .map_err(|_| PipelineError::Task("invalid child pid".into()))?,
+    );
     let mut timed_out = false;
-    let mut killed_at: Option<Instant> = None;
 
-    let exit = loop {
-        match wait4(pid, Some(WaitPidFlag::WNOHANG))? {
-            Some((status, usage)) => {
-                break RunExit {
-                    status,
-                    usage: Some(usage),
-                };
-            }
-            None => {
-                if let Some(limit) = spec.elapsed_limit
-                    && !timed_out
-                    && start.elapsed() >= limit
-                {
-                    let _ = killpg(pid, Signal::SIGKILL);
-                    timed_out = true;
-                    killed_at = Some(Instant::now());
+    let (status, usage) = if let Some(limit) = spec.elapsed_limit {
+        let deadline = tokio::time::Instant::from_std(start + limit);
+        match tokio::time::timeout_at(deadline, child.wait_for_resource_usage()).await {
+            Ok(result) => result?,
+            Err(_) => {
+                let _ = killpg(pid, Signal::SIGKILL);
+                timed_out = true;
+
+                match tokio::time::timeout(KILL_GRACE, child.wait_for_resource_usage()).await {
+                    Ok(result) => result?,
+                    Err(_) => {
+                        return Err(PipelineError::Task(
+                            "the process group did not exit after being killed".to_owned(),
+                        ));
+                    }
                 }
-
-                if let Some(killed_at) = killed_at
-                    && killed_at.elapsed() >= KILL_GRACE
-                {
-                    return Err(PipelineError::Task(
-                        "the process group did not exit after being killed".to_owned(),
-                    ));
-                }
-
-                thread::sleep(POLL_INTERVAL);
             }
         }
+    } else {
+        child.wait_for_resource_usage().await?
     };
 
     let elapsed = start.elapsed();
 
     Ok(RunOutput {
-        exit,
+        exit: RunExit {
+            status,
+            usage: Some(usage),
+        },
         timed_out,
         elapsed,
     })

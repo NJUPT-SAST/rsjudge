@@ -125,6 +125,7 @@ mod tests {
     use rsjudge_grpc::config::GrpcConfig;
     #[cfg(feature = "rest")]
     use rsjudge_rest::config::RestConfig;
+    use toml::to_string_pretty;
 
     use super::{Config, Services};
 
@@ -132,7 +133,7 @@ mod tests {
     fn test_config() -> anyhow::Result<()> {
         println!(
             "{}",
-            toml::to_string_pretty(&Services {
+            to_string_pretty(&Services {
                 #[cfg(feature = "grpc")]
                 grpc: Some(GrpcConfig {
                     listen: vec![
@@ -156,7 +157,7 @@ mod tests {
 
         println!(
             "{}",
-            toml::to_string_pretty(&Services {
+            to_string_pretty(&Services {
                 #[cfg(feature = "grpc")]
                 grpc: None,
                 #[cfg(feature = "rest")]

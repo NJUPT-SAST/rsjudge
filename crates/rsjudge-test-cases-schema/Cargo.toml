@@ -16,4 +16,5 @@ serde.workspace = true
 
 [dev-dependencies]
 serde_json = "1.0.157"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "fs"] }
 toml = "1.2.3"

@@ -112,7 +112,7 @@ pub struct Subtask {
 mod tests {
     use std::num::NonZeroU32;
 
-    use serde_json::json;
+    use serde_json::{from_value, json, to_string_pretty};
 
     use crate::{Case, CasesConfig, JudgeType, ResourceLimits, TaskType};
 
@@ -123,7 +123,7 @@ mod tests {
 
     #[test]
     fn serialize_test() {
-        serde_json::to_string_pretty(&CasesConfig {
+        to_string_pretty(&CasesConfig {
             score: non_zero(100),
             judge: JudgeType::Classic,
             resource_limits: ResourceLimits {
@@ -150,7 +150,7 @@ mod tests {
 
     #[test]
     fn deserialize_test() {
-        serde_json::from_value::<CasesConfig>(json!({
+        from_value::<CasesConfig>(json!({
           "score": 100,
           "judge": {
             "judgeType": "classic"
@@ -176,7 +176,7 @@ mod tests {
         }))
         .unwrap();
 
-        serde_json::from_value::<CasesConfig>(json!({
+        from_value::<CasesConfig>(json!({
           "score": 100,
           "judge": {
             "judgeType": "special-judge",

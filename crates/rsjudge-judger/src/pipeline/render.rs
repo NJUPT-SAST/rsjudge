@@ -161,11 +161,12 @@ mod tests {
 
     use rsjudge_traits::language::config::LanguageDef;
     use rsjudge_traits::language::option::{ConfigValue, LanguageOption};
+    use toml::from_str;
 
     use super::{RenderPaths, render, render_env};
 
     fn language() -> LanguageDef {
-        toml::from_str(
+        from_str(
             r#"
 exec_type = "binary"
 
