@@ -11,18 +11,22 @@
 use std::path::{Path, PathBuf};
 
 use rsjudge_test_cases_schema::{CasesConfig, JudgeType, TaskType};
+use serde_json::{from_str as json_from_str, to_value};
+use tokio::fs;
+use toml::from_str;
 
 /// The fixture directory of the submodule.
-fn fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../schemas/test-cases-schema/out")
-        .canonicalize()
-        .unwrap_or_else(|source| {
-            panic!(
-                "the fixture directory of the `schemas/test-cases-schema` submodule is missing \
-                 ({source}); run `git submodule update --init --recursive` first"
-            )
-        })
+async fn fixtures() -> PathBuf {
+    fs::canonicalize(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/test-cases-schema/out"),
+    )
+    .await
+    .unwrap_or_else(|source| {
+        panic!(
+            "the fixture directory of the `schemas/test-cases-schema` submodule is missing \
+             ({source}); run `git submodule update --init --recursive` first"
+        )
+    })
 }
 
 /// The fixtures and the judge and task types each one exercises.
@@ -50,15 +54,16 @@ fn task_name(task: &TaskType) -> &'static str {
     }
 }
 
-#[test]
-fn every_toml_fixture_deserializes() {
-    let dir = fixtures();
+#[tokio::test]
+async fn every_toml_fixture_deserializes() {
+    let dir = fixtures().await;
 
     for (name, judge, task) in FIXTURES {
         let path = dir.join(format!("{name}.toml"));
-        let text = std::fs::read_to_string(&path)
+        let text = fs::read_to_string(&path)
+            .await
             .unwrap_or_else(|source| panic!("cannot read {}: {source}", path.display()));
-        let config: CasesConfig = toml::from_str(&text)
+        let config: CasesConfig = from_str(&text)
             .unwrap_or_else(|source| panic!("cannot parse {}: {source}", path.display()));
 
         assert_eq!(judge_name(&config.judge), *judge, "{name}.toml judge type");
@@ -66,15 +71,16 @@ fn every_toml_fixture_deserializes() {
     }
 }
 
-#[test]
-fn every_json_fixture_deserializes() {
-    let dir = fixtures();
+#[tokio::test]
+async fn every_json_fixture_deserializes() {
+    let dir = fixtures().await;
 
     for (name, judge, task) in FIXTURES {
         let path = dir.join(format!("{name}.json"));
-        let text = std::fs::read_to_string(&path)
+        let text = fs::read_to_string(&path)
+            .await
             .unwrap_or_else(|source| panic!("cannot read {}: {source}", path.display()));
-        let config: CasesConfig = serde_json::from_str(&text)
+        let config: CasesConfig = json_from_str(&text)
             .unwrap_or_else(|source| panic!("cannot parse {}: {source}", path.display()));
 
         assert_eq!(judge_name(&config.judge), *judge, "{name}.json judge type");
@@ -82,29 +88,31 @@ fn every_json_fixture_deserializes() {
     }
 }
 
-#[test]
-fn json_and_toml_fixtures_agree() {
-    let dir = fixtures();
+#[tokio::test]
+async fn json_and_toml_fixtures_agree() {
+    let dir = fixtures().await;
 
     for (name, _, _) in FIXTURES {
         let toml_path = dir.join(format!("{name}.toml"));
         let json_path = dir.join(format!("{name}.json"));
 
-        let toml_text = std::fs::read_to_string(&toml_path)
+        let toml_text = fs::read_to_string(&toml_path)
+            .await
             .unwrap_or_else(|source| panic!("cannot read {}: {source}", toml_path.display()));
-        let json_text = std::fs::read_to_string(&json_path)
+        let json_text = fs::read_to_string(&json_path)
+            .await
             .unwrap_or_else(|source| panic!("cannot read {}: {source}", json_path.display()));
 
-        let from_toml: CasesConfig = toml::from_str(&toml_text)
+        let from_toml: CasesConfig = from_str(&toml_text)
             .unwrap_or_else(|source| panic!("cannot parse {}: {source}", toml_path.display()));
-        let from_json: CasesConfig = serde_json::from_str(&json_text)
+        let from_json: CasesConfig = json_from_str(&json_text)
             .unwrap_or_else(|source| panic!("cannot parse {}: {source}", json_path.display()));
 
         // Both fixtures describe the same problem, so a value read from one has
         // to serialize to the same JSON as the value read from the other.
         assert_eq!(
-            serde_json::to_value(&from_toml).expect("the TOML fixture serializes"),
-            serde_json::to_value(&from_json).expect("the JSON fixture serializes"),
+            to_value(&from_toml).expect("the TOML fixture serializes"),
+            to_value(&from_json).expect("the JSON fixture serializes"),
             "{name}: the TOML and JSON fixtures disagree"
         );
     }

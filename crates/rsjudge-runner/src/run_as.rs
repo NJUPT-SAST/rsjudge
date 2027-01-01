@@ -212,7 +212,7 @@ impl WithSeccomp for Command {
 #[cfg(test)]
 mod tests {
     use capctl::caps::CapSet;
-    use serde_json::json;
+    use serde_json::{from_value, json};
     use tokio::process::Command;
 
     use super::*;
@@ -223,7 +223,7 @@ mod tests {
         // A permissive profile: default action is ALLOW, so the child can
         // run normally. This exercises the full `with_seccomp` -> pre_exec
         // -> prctl pipeline.
-        let config: SeccompConfig = serde_json::from_value(json!({
+        let config: SeccompConfig = from_value(json!({
             "defaultAction": { "action": "SCMP_ACT_ALLOW" },
         }))
         .unwrap();

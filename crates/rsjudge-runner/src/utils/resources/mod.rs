@@ -183,6 +183,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use rsjudge_traits::resource::ResourceLimit;
+    use tokio::process::Command;
 
     use crate::Error;
     use crate::utils::resources::WithResourceLimit as _;
@@ -190,7 +191,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_wait_for_resource_usage() {
-        let mut command = tokio::process::Command::new("sleep");
+        let mut command = Command::new("sleep");
         command.arg("10");
         let mut child = command
             .spawn_with_resource_limit(ResourceLimit::new(

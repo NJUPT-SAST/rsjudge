@@ -10,6 +10,8 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+async-compression = { version = "0.4.56", features = ["tokio", "zstd"] }
+async-tempfile = "0.9.0"
 bytes = "1.12.2"
 futures = "0.3.34"
 nix = { version = "0.32.0", features = ["process", "signal"] }
@@ -19,8 +21,7 @@ rsjudge-traits.workspace = true
 rsjudge-utils.workspace = true
 serde.workspace = true
 shell-words = "1.1.1"
-tar = "0.4"
-tempfile = "3.27.0"
+tar-codec = "0.0.22"
 thiserror = "2.0.21"
 tokio = { workspace = true, features = [
     "io-util",
@@ -31,9 +32,11 @@ tokio = { workspace = true, features = [
     "time",
 ] }
 toml = "1.2.3"
-zstd = "0.14"
 
 [dev-dependencies]
 serde_json = "1.0.157"
+tar = "0.4"
+tempfile = "3.27.0"
 tokio = { workspace = true, features = ["rt-multi-thread", "full"] }
 toml = "1.2.3"
+zstd = "0.14"

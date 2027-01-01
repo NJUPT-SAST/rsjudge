@@ -14,8 +14,11 @@ use rsjudge_judger::pipeline::{
 };
 use rsjudge_runner::{Access, AllowRule, LandlockConfig, PhasePolicy, SeccompConfig};
 use rsjudge_traits::language::config::LanguageDef;
-use serde_json::json;
+use serde_json::{from_value, json};
 use tempfile::TempDir;
+use tokio::fs;
+use toml::from_str;
+use zstd::stream::write::Encoder;
 
 /// How long a compiler may take in these tests.
 const COMPILE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -42,7 +45,7 @@ fn executors() -> HashMap<String, LanguageDef> {
         "/../../config-demo/executors.toml"
     ));
 
-    toml::from_str(text).expect("cannot parse executors.toml")
+    from_str(text).expect("cannot parse executors.toml")
 }
 
 /// Read a test fixture at compile time.
@@ -65,7 +68,7 @@ const PROBLEM_SUBTASK: &str = fixture!("problem-subtask.toml");
 const PROBLEM_SINGLE: &str = fixture!("problem-single.toml");
 
 fn permissive_seccomp() -> SeccompConfig {
-    serde_json::from_value(json!({
+    from_value(json!({
         "defaultAction": { "action": "SCMP_ACT_ALLOW" },
     }))
     .expect("invalid permissive profile")
@@ -203,7 +206,9 @@ async fn a_denied_path_fails_the_open() {
     // A secret file outside every path the policy grants.
     let secret_dir = TempDir::new().expect("failed to create the secret directory");
     let secret = secret_dir.path().join("answer.txt");
-    std::fs::write(&secret, "secret\n").expect("failed to write the secret");
+    fs::write(&secret, "secret\n")
+        .await
+        .expect("failed to write the secret");
     let source = format!(
         r#"#include <errno.h>
 #include <fcntl.h>
@@ -290,11 +295,14 @@ fn dotnet_available() -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
-fn write_archive(dir: &TempDir, name: &str, files: &[(&str, &str)]) -> PathBuf {
+async fn write_archive(dir: &TempDir, name: &str, files: &[(&str, &str)]) -> PathBuf {
     let path = dir.path().join(name);
-    let file = std::fs::File::create(&path).expect("failed to create the problem archive");
-    let encoder =
-        zstd::stream::write::Encoder::new(file, 0).expect("failed to start the compressor");
+    let file = fs::File::create(&path)
+        .await
+        .expect("failed to create the problem archive")
+        .into_std()
+        .await;
+    let encoder = Encoder::new(file, 0).expect("failed to start the compressor");
     let mut archive = tar::Builder::new(encoder);
 
     for (entry_name, contents) in files {
@@ -313,7 +321,7 @@ fn write_archive(dir: &TempDir, name: &str, files: &[(&str, &str)]) -> PathBuf {
     path
 }
 
-fn simple_problem(dir: &TempDir) -> PathBuf {
+async fn simple_problem(dir: &TempDir) -> PathBuf {
     let problem = PROBLEM_SIMPLE;
     write_archive(
         dir,
@@ -326,6 +334,7 @@ fn simple_problem(dir: &TempDir) -> PathBuf {
             ("2.ans", "goodbye, rsjudge\n"),
         ],
     )
+    .await
 }
 
 #[tokio::test]
@@ -336,9 +345,11 @@ async fn a_problem_runs_every_case_and_scores_the_submission() {
     }
 
     let dir = TempDir::new().expect("failed to create the problem directory");
-    let archive = simple_problem(&dir);
+    let archive = simple_problem(&dir).await;
 
-    let problem = Problem::load(&archive).expect("failed to load the problem");
+    let problem = Problem::load(&archive)
+        .await
+        .expect("failed to load the problem");
     let outcome = pipeline(permissive_seccomp())
         .judge_problem(&problem, "C", HELLO_C)
         .await
@@ -379,9 +390,12 @@ async fn a_failed_case_zeroes_its_subtask() {
             ("2.in", "rsjudge\n"),
             ("2.ans", "goodbye, rsjudge\n"),
         ],
-    );
+    )
+    .await;
 
-    let problem = Problem::load(&archive).expect("failed to load the problem");
+    let problem = Problem::load(&archive)
+        .await
+        .expect("failed to load the problem");
     let outcome = pipeline(permissive_seccomp())
         .judge_problem(&problem, "C", HELLO_C)
         .await
@@ -407,9 +421,11 @@ async fn a_broken_submission_scores_zero_without_running() {
     }
 
     let dir = TempDir::new().expect("failed to create the problem directory");
-    let archive = simple_problem(&dir);
+    let archive = simple_problem(&dir).await;
 
-    let problem = Problem::load(&archive).expect("failed to load the problem");
+    let problem = Problem::load(&archive)
+        .await
+        .expect("failed to load the problem");
     let outcome = pipeline(permissive_seccomp())
         .judge_problem(&problem, "C", BROKEN_C)
         .await
@@ -437,9 +453,12 @@ async fn a_source_code_language_checks_and_runs_the_source() {
             ("1.in", "rsjudge\n"),
             ("1.ans", "hello, rsjudge\n"),
         ],
-    );
+    )
+    .await;
 
-    let problem = Problem::load(&archive).expect("failed to load the problem");
+    let problem = Problem::load(&archive)
+        .await
+        .expect("failed to load the problem");
     let source = "name = input()\nprint(f\"hello, {name}\")\n";
     let outcome = pipeline(permissive_seccomp())
         .judge_problem(&problem, "Python", source)
@@ -467,10 +486,11 @@ async fn a_byte_code_language_compiles_then_runs_the_runtime() {
             ("1.in", "rsjudge\n"),
             ("1.ans", "rsjudge\n"),
         ],
-    );
+    )
+    .await;
 
     let mut executors = executors();
-    let def: LanguageDef = toml::from_str(
+    let def: LanguageDef = from_str(
         r#"
 exec_type = "byte_code"
 src_extension = "txt"
@@ -487,7 +507,9 @@ allow_exec = ["/usr/bin/cat"]
     .expect("invalid language definition");
     executors.insert("ByteCodeTest".to_owned(), def);
 
-    let problem = Problem::load(&archive).expect("failed to load the problem");
+    let problem = Problem::load(&archive)
+        .await
+        .expect("failed to load the problem");
     let pipeline = Pipeline::new(executors, permissive_seccomp(), permissive_landlock());
     let outcome = pipeline
         .judge_problem(&problem, "ByteCodeTest", "cat\n")
@@ -509,10 +531,11 @@ async fn a_missing_runtime_is_a_configuration_error() {
         &dir,
         "problem.tar.zst",
         &[("problem.toml", problem_toml), ("1.in", ""), ("1.ans", "")],
-    );
+    )
+    .await;
 
     let mut executors = executors();
-    let def: LanguageDef = toml::from_str(
+    let def: LanguageDef = from_str(
         r#"
 exec_type = "source_code"
 src_extension = "txt"
@@ -524,7 +547,9 @@ command = "/usr/bin/rsjudge-missing-runtime-xyz {src_file}"
     .expect("invalid language definition");
     executors.insert("Missing".to_owned(), def);
 
-    let problem = Problem::load(&archive).expect("failed to load the problem");
+    let problem = Problem::load(&archive)
+        .await
+        .expect("failed to load the problem");
     let pipeline = Pipeline::new(executors, permissive_seccomp(), permissive_landlock());
     let error = pipeline
         .judge_problem(&problem, "Missing", "print(1)")
@@ -540,7 +565,7 @@ command = "/usr/bin/rsjudge-missing-runtime-xyz {src_file}"
 #[tokio::test]
 async fn compile_and_execute_environment_is_injected() {
     let mut executors = executors();
-    let def: LanguageDef = toml::from_str(
+    let def: LanguageDef = from_str(
         r#"
 exec_type = "byte_code"
 src_extension = "txt"
@@ -581,7 +606,7 @@ env = { STAGE = "execute" }
 #[tokio::test]
 async fn a_rejected_source_reports_a_compile_error_without_pattern_details() {
     let mut executors = executors();
-    let def: LanguageDef = toml::from_str(
+    let def: LanguageDef = from_str(
         r#"
 exec_type = "source_code"
 src_extension = "txt"

@@ -46,7 +46,6 @@ mod render;
 mod workspace;
 
 use std::collections::HashMap;
-use std::fs::{canonicalize, read};
 use std::num::NonZeroU64;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
@@ -54,6 +53,7 @@ use std::time::{Duration, Instant};
 
 use nix::sys::signal::Signal;
 use rsjudge_runner::landlock::{expand_pattern, interpreter_of};
+use rsjudge_runner::user::{self, home_dir};
 use rsjudge_runner::{
     Access, Grant, Handler, LandlockConfig, LandlockSandbox, PhasePolicy, SeccompConfig,
     WithSeccomp,
@@ -193,20 +193,25 @@ impl Pipeline {
             elapsed: request.elapsed_limit,
             memory: request.memory_limit,
         };
-        let execution = self
-            .execute_case(
-                &compiled,
-                request.stdin.as_deref().map(str::as_bytes),
-                limits,
-                "run",
-            )
-            .await?;
+        let result = async {
+            let execution = self
+                .execute_case(
+                    &compiled,
+                    request.stdin.as_deref().map(str::as_bytes),
+                    limits,
+                    "run",
+                )
+                .await?;
 
-        Ok(CaseOutcome {
-            verdict: execution.verdict,
-            compile: compiled.compile.clone(),
-            execution: Some(execution.report),
-        })
+            Ok::<_, PipelineError>(CaseOutcome {
+                verdict: execution.verdict,
+                compile: compiled.compile.clone(),
+                execution: Some(execution.report),
+            })
+        }
+        .await;
+        compiled.workspace.cleanup().await;
+        result
     }
 
     /// Compile one submission and judge it against every case of `problem`.
@@ -254,63 +259,68 @@ impl Pipeline {
         };
 
         let limits = problem.limits();
-        let mut case_results = Vec::new();
-        let mut subtask_results = Vec::new();
-        let mut score = 0;
+        let result = async {
+            let mut case_results = Vec::new();
+            let mut subtask_results = Vec::new();
+            let mut score = 0;
 
-        match problem.task() {
-            ProblemTask::Simple { cases } => {
-                for (index, case) in cases.iter().enumerate() {
-                    let result = self.judge_case(&compiled, case, index + 1, limits).await?;
-                    score += result.score;
-                    case_results.push(result);
-                }
-            }
-
-            ProblemTask::Subtask { subtasks } => {
-                for (subtask_index, subtask) in subtasks.iter().enumerate() {
-                    let mut verdict = Verdict::Accepted;
-
-                    for case in &subtask.cases {
-                        let index = case_results.len() + 1;
-                        let result = self.judge_case(&compiled, case, index, limits).await?;
-
-                        if result.verdict != Verdict::Accepted && verdict == Verdict::Accepted {
-                            verdict = result.verdict;
-                        }
-
+            match problem.task() {
+                ProblemTask::Simple { cases } => {
+                    for (index, case) in cases.iter().enumerate() {
+                        let result = self.judge_case(&compiled, case, index + 1, limits).await?;
+                        score += result.score;
                         case_results.push(result);
                     }
+                }
 
-                    let earned = if verdict == Verdict::Accepted {
-                        subtask.score
-                    } else {
-                        0
-                    };
-                    score += earned;
-                    subtask_results.push(SubtaskResult {
-                        index: subtask_index + 1,
-                        verdict,
-                        score: earned,
-                        max_score: subtask.score,
-                    });
+                ProblemTask::Subtask { subtasks } => {
+                    for (subtask_index, subtask) in subtasks.iter().enumerate() {
+                        let mut verdict = Verdict::Accepted;
+
+                        for case in &subtask.cases {
+                            let index = case_results.len() + 1;
+                            let result = self.judge_case(&compiled, case, index, limits).await?;
+
+                            if result.verdict != Verdict::Accepted && verdict == Verdict::Accepted {
+                                verdict = result.verdict;
+                            }
+
+                            case_results.push(result);
+                        }
+
+                        let earned = if verdict == Verdict::Accepted {
+                            subtask.score
+                        } else {
+                            0
+                        };
+                        score += earned;
+                        subtask_results.push(SubtaskResult {
+                            index: subtask_index + 1,
+                            verdict,
+                            score: earned,
+                            max_score: subtask.score,
+                        });
+                    }
                 }
             }
+
+            let verdict = case_results
+                .iter()
+                .find(|case| case.verdict != Verdict::Accepted)
+                .map_or(Verdict::Accepted, |case| case.verdict);
+
+            Ok::<_, PipelineError>(ProblemOutcome {
+                verdict,
+                compile: compiled.compile.clone(),
+                cases: case_results,
+                subtasks: subtask_results,
+                score,
+                total_score: problem.total_score(),
+            })
         }
-
-        let verdict = case_results
-            .iter()
-            .find(|case| case.verdict != Verdict::Accepted)
-            .map_or(Verdict::Accepted, |case| case.verdict);
-
-        Ok(ProblemOutcome {
-            verdict,
-            compile: compiled.compile.clone(),
-            cases: case_results,
-            subtasks: subtask_results,
-            score,
-            total_score: problem.total_score(),
-        })
+        .await;
+        compiled.workspace.cleanup().await;
+        result
     }
 
     /// Compile `source` in the language `language`.
@@ -333,17 +343,32 @@ impl Pipeline {
             }));
         }
 
-        let workspace = Workspace::create()?;
+        let workspace = Workspace::create().await?;
         // The source keeps a random name unless the language asks for a
         // specific one, so a submission cannot predict where it is stored.
-        let source_path = match def.src_rename() {
-            Some(name) => workspace.write(name, source.as_bytes())?,
-            None => workspace.write_random("src-", def.src_extension(), source.as_bytes())?,
-        };
+        let setup = async {
+            let source_path = match def.src_rename() {
+                Some(name) => workspace.write(name, source.as_bytes()).await?,
+                None => {
+                    workspace
+                        .write_with_template("src-", def.src_extension(), source.as_bytes())
+                        .await?
+                }
+            };
 
-        let out_file = match def.out_rename() {
-            Some(name) => workspace.join(name),
-            None => workspace.random_path("out-", def.out_extension())?,
+            let out_file = match def.out_rename() {
+                Some(name) => workspace.join(name),
+                None => workspace.random_path("out-", def.out_extension()).await?,
+            };
+            Ok::<_, PipelineError>((source_path, out_file))
+        }
+        .await;
+        let (source_path, out_file) = match setup {
+            Ok(paths) => paths,
+            Err(error) => {
+                workspace.cleanup().await;
+                return Err(error);
+            }
         };
 
         let option = LanguageOption {
@@ -366,7 +391,7 @@ impl Pipeline {
                 render_env_map(def, None, &option, &paths, "execute")?,
             ),
             ExecType::ByteCode { execute, .. } | ExecType::SourceCode { execute, .. } => (
-                Some(execute_command(execute, def, &option, &paths)?),
+                Some(execute_command(execute, def, &option, &paths).await?),
                 execute.allow_exec().to_vec(),
                 render_env_map(def, Some(execute), &option, &paths, "execute")?,
             ),
@@ -398,10 +423,13 @@ impl Pipeline {
                     &programs,
                     template.allow_exec(),
                     None,
-                )?;
+                    home_for(ExecUser::Builder),
+                )
+                .await?;
                 let report = self.compile(&workspace, &script, landlock, &env).await?;
 
                 if !report.success {
+                    workspace.cleanup().await;
                     return Ok(CompileOutcome::Failed(report));
                 }
 
@@ -412,12 +440,12 @@ impl Pipeline {
 
         let (program, args) = match (def.exec_type(), execution) {
             (ExecType::Binary { .. }, _) => {
-                ensure_artifact(&out_file)?;
+                ensure_artifact(&out_file).await?;
                 (out_file, Vec::new())
             }
 
             (ExecType::ByteCode { .. }, Some(execution)) => {
-                ensure_artifact(&out_file)?;
+                ensure_artifact(&out_file).await?;
                 execution
             }
 
@@ -487,7 +515,12 @@ impl Pipeline {
         label: &str,
     ) -> Result<CaseExecution, PipelineError> {
         let stdin = match stdin {
-            Some(bytes) => Some(compiled.workspace.write(&format!("{label}.in"), bytes)?),
+            Some(bytes) => Some(
+                compiled
+                    .workspace
+                    .write(&format!("{label}.in"), bytes)
+                    .await?,
+            ),
             None => None,
         };
         let stdout = compiled.workspace.join(&format!("{label}.out"));
@@ -500,7 +533,9 @@ impl Pipeline {
             &[],
             &compiled.run_allow_exec,
             Some(&compiled.program),
-        )?;
+            home_for(ExecUser::Runner),
+        )
+        .await?;
 
         let spec = RunSpec {
             program: compiled.program.clone(),
@@ -516,9 +551,7 @@ impl Pipeline {
             env: compiled.run_env.clone(),
         };
 
-        let output = tokio::task::spawn_blocking(move || execute::run(spec))
-            .await
-            .map_err(|err| PipelineError::Task(err.to_string()))??;
+        let output = execute::run(spec).await?;
 
         let (cpu_time_ms, max_rss_kb) = execute::usage_of(&output);
         let verdict = verdict_of(&output, limits.memory);
@@ -529,8 +562,8 @@ impl Pipeline {
             elapsed_ms: millis(output.elapsed),
             cpu_time_ms,
             max_rss_kb,
-            stdout: read_lossy(&stdout),
-            stderr: read_lossy(&stderr),
+            stdout: read_lossy(&stdout).await,
+            stderr: read_lossy(&stderr).await,
         };
 
         Ok(CaseExecution {
@@ -634,17 +667,18 @@ pub struct RunRequest {
 /// workspace, the executable of every command, the executables its
 /// `allow_exec` names, and the dynamic linker of each ELF binary. A command's
 /// main executable must be an absolute path.
-fn build_landlock(
+async fn build_landlock(
     phase: &PhasePolicy,
     workspace: &Path,
     writable_workspace: bool,
     programs: &[PathBuf],
     allow_exec: &[PathBuf],
     program: Option<&Path>,
+    home: Option<PathBuf>,
 ) -> Result<LandlockSandbox, PipelineError> {
     let mut grants: Vec<Grant> = phase.grants().collect();
 
-    let workspace = canonicalize(workspace)?;
+    let workspace = tokio::fs::canonicalize(workspace).await?;
     let mut workspace_access = vec![Access::Read];
     if writable_workspace {
         workspace_access.extend([Access::Write, Access::Create, Access::Remove]);
@@ -664,20 +698,17 @@ fn build_landlock(
     }
     executables.extend(programs.iter().cloned());
 
-    for pattern in allow_exec {
-        let expanded = expand_pattern(pattern)?;
-        executables.extend(expanded);
-    }
-
     for executable in executables {
-        let canonical = canonicalize(&executable).map_err(|_| PipelineError::MissingRuntime {
-            program: executable.display().to_string(),
+        let canonical = tokio::fs::canonicalize(&executable).await.map_err(|_| {
+            PipelineError::MissingRuntime {
+                program: executable.display().to_string(),
+            }
         })?;
         grants.push(Grant {
             path: canonical.clone(),
             access: vec![Access::Execute, Access::Read],
         });
-        if let Some(interpreter) = interpreter_of(&canonical)? {
+        if let Some(interpreter) = interpreter_of(&canonical).await? {
             grants.push(Grant {
                 path: interpreter,
                 access: vec![Access::Execute, Access::Read],
@@ -685,12 +716,40 @@ fn build_landlock(
         }
     }
 
-    Ok(LandlockSandbox::prepare(&grants)?)
+    for pattern in allow_exec {
+        let expanded = expand_pattern(pattern, home.as_deref()).await?;
+        for executable in expanded {
+            let Ok(canonical) = tokio::fs::canonicalize(&executable).await else {
+                // A missing allow-list helper is skipped: it may be optional or
+                // installed under another toolchain layout.
+                continue;
+            };
+            if !is_file(&canonical).await {
+                continue;
+            }
+            grants.push(Grant {
+                path: canonical.clone(),
+                access: vec![Access::Execute, Access::Read],
+            });
+            if let Some(interpreter) = interpreter_of(&canonical).await? {
+                grants.push(Grant {
+                    path: interpreter,
+                    access: vec![Access::Execute, Access::Read],
+                });
+            }
+        }
+    }
+
+    Ok(
+        tokio::task::spawn_blocking(move || LandlockSandbox::prepare(&grants))
+            .await
+            .map_err(|err| PipelineError::Task(err.to_string()))??,
+    )
 }
 
 /// Render the execute template of `def` and split it into a program and its
 /// arguments.
-fn execute_command(
+async fn execute_command(
     template: &CommandDef,
     def: &LanguageDef,
     option: &LanguageOption,
@@ -716,7 +775,7 @@ fn execute_command(
     }
 
     let program = parts.remove(0);
-    let program = resolve_program(&program, paths.tmp_dir)?;
+    let program = resolve_program(&program, paths.tmp_dir).await?;
 
     Ok((program, parts))
 }
@@ -756,11 +815,11 @@ fn reject_reason(def: &LanguageDef, source: &str) -> Option<String> {
 
 /// Resolve the program of an execute template: an absolute path, or a path
 /// inside the run directory.
-fn resolve_program(program: &str, workspace: &Path) -> Result<PathBuf, PipelineError> {
+async fn resolve_program(program: &str, workspace: &Path) -> Result<PathBuf, PipelineError> {
     let path = Path::new(program);
 
     if path.is_absolute() {
-        if path.is_file() {
+        if is_file(path).await {
             return Ok(path.to_owned());
         }
 
@@ -772,7 +831,7 @@ fn resolve_program(program: &str, workspace: &Path) -> Result<PathBuf, PipelineE
     if program.contains('/') {
         let candidate = workspace.join(path);
 
-        if candidate.is_file() {
+        if is_file(&candidate).await {
             return Ok(candidate);
         }
 
@@ -787,8 +846,8 @@ fn resolve_program(program: &str, workspace: &Path) -> Result<PathBuf, PipelineE
 }
 
 /// Refuse a compile step that produced no artifact.
-fn ensure_artifact(path: &Path) -> Result<(), PipelineError> {
-    if path.is_file() {
+async fn ensure_artifact(path: &Path) -> Result<(), PipelineError> {
+    if is_file(path).await {
         Ok(())
     } else {
         Err(PipelineError::MissingArtifact {
@@ -827,11 +886,40 @@ fn verdict_of(output: &RunOutput, memory_limit: Option<NonZeroU64>) -> Verdict {
 }
 
 /// Read a file the run wrote, replacing invalid UTF-8 instead of failing.
-fn read_lossy(path: &Path) -> String {
-    read(path).map_or_else(
+async fn read_lossy(path: &Path) -> String {
+    tokio::fs::read(path).await.map_or_else(
         |_| String::new(),
         |bytes| String::from_utf8_lossy(&bytes).into_owned(),
     )
+}
+
+/// Whether `path` is a regular file, without blocking the runtime.
+async fn is_file(path: &Path) -> bool {
+    tokio::fs::metadata(path)
+        .await
+        .is_ok_and(|metadata| metadata.is_file())
+}
+
+/// The user a sandbox step executes as.
+#[derive(Clone, Copy)]
+enum ExecUser {
+    /// The step that builds or checks a submission.
+    Builder,
+    /// The step that runs the compiled program.
+    Runner,
+}
+
+/// The home directory of `user`, falling back to `HOME` when the account is
+/// not present in the local user database.
+fn home_for(user: ExecUser) -> Option<PathBuf> {
+    let account = match user {
+        ExecUser::Builder => user::builder().ok(),
+        ExecUser::Runner => user::runner().ok(),
+    };
+
+    account
+        .and_then(home_dir)
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
 }
 
 /// Convert a duration to whole milliseconds, saturating on overflow.

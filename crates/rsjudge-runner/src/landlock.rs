@@ -17,23 +17,19 @@
 //! does not provide them fails the sandbox closed, so no submission runs
 //! without the policy its configuration asks for.
 
-use std::fs::File;
-use std::io::{Read as _, Seek as _, SeekFrom};
+use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
-use std::{env, io, str};
+use std::{io, str};
 
 use landlock::{
     ABI, Access as _, AccessFs, BitFlags, CompatLevel, Compatible as _, PathBeneath, PathFd,
     Ruleset, RulesetAttr as _, RulesetCreated, RulesetCreatedAttr as _,
 };
 use serde::{Deserialize, Serialize};
+use tokio::fs::File;
+use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 
 use crate::error::Result;
-
-/// The home directory of the current user, as `~` patterns expand it.
-fn home_dir() -> Option<PathBuf> {
-    env::var_os("HOME").map(PathBuf::from)
-}
 
 /// A group of filesystem accesses granted by one rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -243,10 +239,10 @@ impl LandlockSandbox {
 ///
 /// A `*` matches any sequence of bytes within one path component, and `**`
 /// matches zero or more path components (for example
-/// `/usr/lib*/gcc/**/cc1`). A leading `~` stands for the current user's home
-/// directory (`HOME`), so `~/.nuget/**/tools/ilc` expands beneath it. A
-/// pattern without a wildcard is returned unchanged, whether or not the file
-/// exists. A glob that matches nothing
+/// `/usr/lib*/gcc/**/cc1`). A leading `~` stands for the home directory of the
+/// user the step executes as, passed as `home`, so `~/.nuget/**/tools/ilc`
+/// expands beneath it. A pattern without a wildcard is returned unchanged,
+/// whether or not the file exists. A glob that matches nothing
 /// yields no paths: toolchains place their helpers in different directories
 /// across distributions (GCC uses `lib/gcc` or `lib64/gcc` on Arch and
 /// `libexec/gcc` on Debian/Ubuntu), so an unmatched alternative is skipped
@@ -256,13 +252,22 @@ impl LandlockSandbox {
 /// # Errors
 ///
 /// Returns an error when a pattern is neither absolute nor starts with `~`,
-/// when `HOME` is unset for a `~` pattern, or when the pattern is not a valid
+/// when `home` is `None` for a `~` pattern, or when the pattern is not a valid
 /// glob.
-pub fn expand_pattern(pattern: &Path) -> io::Result<Vec<PathBuf>> {
-    expand_pattern_with_home(pattern, home_dir().as_deref())
+pub async fn expand_pattern(pattern: &Path, home: Option<&Path>) -> io::Result<Vec<PathBuf>> {
+    let pattern = pattern.to_owned();
+    let home = home.map(Path::to_owned);
+
+    tokio::task::spawn_blocking(move || expand_pattern_with_home(&pattern, home.as_deref()))
+        .await
+        .map_err(io::Error::other)?
 }
 
 /// Expand `pattern`, resolving a leading `~` against `home`.
+// TODO(#596): once `run_as` lands with the three-user model, the pattern is
+// expected to be expanded with the execution user's permissions (in the child
+// after the privilege drop) so a `~` pattern can read that user's home even
+// when the supervisor cannot. Keep the traversal synchronous there for now.
 fn expand_pattern_with_home(pattern: &Path, home: Option<&Path>) -> io::Result<Vec<PathBuf>> {
     let text = pattern.to_str().ok_or_else(|| {
         io::Error::new(
@@ -318,12 +323,12 @@ fn expand_pattern_with_home(pattern: &Path, home: Option<&Path>) -> io::Result<V
     Ok(paths)
 }
 
-/// The error a `~` pattern raises when `HOME` is not set.
+/// The error a `~` pattern raises when the execution user has no home.
 fn missing_home(pattern: &Path) -> io::Error {
     io::Error::new(
         io::ErrorKind::NotFound,
         format!(
-            "the allow_exec pattern `{}` uses ~ but HOME is not set",
+            "the allow_exec pattern `{}` uses ~ but the user has no home directory",
             pattern.display()
         ),
     )
@@ -339,10 +344,10 @@ fn missing_home(pattern: &Path) -> io::Error {
 ///
 /// Returns an error when the file cannot be read or its ELF headers are
 /// malformed.
-pub fn interpreter_of(path: &Path) -> io::Result<Option<PathBuf>> {
-    let mut file = File::open(path)?;
+pub async fn interpreter_of(path: &Path) -> io::Result<Option<PathBuf>> {
+    let mut file = File::open(path).await?;
     let mut header = [0u8; 64];
-    let read = file.read(&mut header)?;
+    let read = file.read(&mut header).await?;
     if read < 52 || &header[..4] != b"\x7fELF" {
         return Ok(None);
     }
@@ -361,10 +366,10 @@ pub fn interpreter_of(path: &Path) -> io::Result<Option<PathBuf>> {
         _ => return Ok(None),
     };
 
-    file.seek(SeekFrom::Start(phoff))?;
+    file.seek(SeekFrom::Start(phoff)).await?;
     for _ in 0..phnum {
         let mut entry = vec![0u8; usize::from(phentsize)];
-        if file.read_exact(&mut entry).is_err() {
+        if file.read_exact(&mut entry).await.is_err() {
             break;
         }
         let p_type = u32::from_le_bytes(entry[0..4].try_into().unwrap());
@@ -386,9 +391,9 @@ pub fn interpreter_of(path: &Path) -> io::Result<Option<PathBuf>> {
         if size == 0 || size > 4096 {
             return Ok(None);
         }
-        file.seek(SeekFrom::Start(offset))?;
+        file.seek(SeekFrom::Start(offset)).await?;
         let mut raw = vec![0u8; usize::try_from(size).unwrap_or(0)];
-        file.read_exact(&mut raw)?;
+        file.read_exact(&mut raw).await?;
         let end = raw.iter().position(|&byte| byte == 0).unwrap_or(raw.len());
         let text = str::from_utf8(&raw[..end])
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
@@ -401,13 +406,13 @@ pub fn interpreter_of(path: &Path) -> io::Result<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use std::env::temp_dir;
-    use std::fs::{canonicalize, create_dir_all, remove_dir_all, remove_file, write};
-    use std::os::unix::fs::symlink;
     use std::os::unix::process::CommandExt as _;
     use std::path::{Path, PathBuf};
     use std::process::{self, Command};
 
     use landlock::{AccessFs, BitFlags};
+    use tokio::fs;
+    use toml::{from_str, to_string};
 
     use super::{
         Access, AllowRule, Grant, LandlockConfig, LandlockSandbox, PhasePolicy, expand_pattern,
@@ -438,7 +443,7 @@ mod tests {
 
     #[test]
     fn parse_a_landlock_config() {
-        let config: LandlockConfig = toml::from_str(
+        let config: LandlockConfig = from_str(
             r#"
 [build]
 [[build.allow]]
@@ -478,16 +483,18 @@ access = ["read"]
             paths: vec!["/usr".into()],
             access: vec![Access::Read],
         };
-        let text = toml::to_string(&rule).expect("failed to serialize");
+        let text = to_string(&rule).expect("failed to serialize");
         assert!(text.contains("read"));
     }
 
-    #[test]
-    fn interpreter_of_a_script_is_none() {
+    #[tokio::test]
+    async fn interpreter_of_a_script_is_none() {
         let path = temp_dir().join(format!("rsjudge-elf-test-{}.txt", process::id()));
-        write(&path, b"not an elf").expect("failed to write");
-        let result = interpreter_of(&path).expect("failed to read");
-        let _ = remove_file(&path);
+        fs::write(&path, b"not an elf")
+            .await
+            .expect("failed to write");
+        let result = interpreter_of(&path).await.expect("failed to read");
+        let _ = fs::remove_file(&path).await;
         assert!(result.is_none());
     }
 
@@ -501,10 +508,10 @@ access = ["read"]
         assert!(error.to_string().contains("grants no access"));
     }
 
-    #[test]
-    fn a_missing_grant_path_is_refused() {
+    #[tokio::test]
+    async fn a_missing_grant_path_is_refused() {
         let path = temp_dir().join("rsjudge-landlock-missing-path");
-        let _ = remove_dir_all(&path);
+        let _ = fs::remove_dir_all(&path).await;
         assert!(
             LandlockSandbox::prepare(&[Grant {
                 path,
@@ -515,29 +522,38 @@ access = ["read"]
         );
     }
 
-    #[test]
-    fn a_sandbox_denies_an_ungranted_path_and_its_symlink() {
+    #[tokio::test]
+    async fn a_sandbox_denies_an_ungranted_path_and_its_symlink() {
         let scratch = temp_dir().join(format!("rsjudge-landlock-test-{}", process::id()));
-        let _ = remove_dir_all(&scratch);
-        create_dir_all(&scratch).expect("failed to create the scratch directory");
+        let _ = fs::remove_dir_all(&scratch).await;
+        fs::create_dir_all(&scratch)
+            .await
+            .expect("failed to create the scratch directory");
         let secret = scratch.join("answer.txt");
-        write(&secret, "secret\n").expect("failed to write the secret");
+        fs::write(&secret, "secret\n")
+            .await
+            .expect("failed to write the secret");
         let link = scratch.join("link.txt");
-        symlink(&secret, &link).expect("failed to create the symlink");
+        fs::symlink(&secret, &link)
+            .await
+            .expect("failed to create the symlink");
 
         let mut grants = Vec::new();
         for path in ["/usr", "/lib", "/lib64", "/etc", "/opt"] {
-            if Path::new(path).exists() {
+            if fs::try_exists(path).await.unwrap_or(false) {
                 grants.push(Grant {
                     path: PathBuf::from(path),
                     access: vec![Access::Read],
                 });
             }
         }
-        let cat = canonicalize("/bin/cat")
-            .or_else(|_| canonicalize("/usr/bin/cat"))
-            .expect("cat is not available");
-        if let Some(interpreter) = interpreter_of(&cat).expect("failed to read cat") {
+        let cat = match fs::canonicalize("/bin/cat").await {
+            Ok(path) => path,
+            Err(_) => fs::canonicalize("/usr/bin/cat")
+                .await
+                .expect("cat is not available"),
+        };
+        if let Some(interpreter) = interpreter_of(&cat).await.expect("failed to read cat") {
             grants.push(Grant {
                 path: interpreter,
                 access: vec![Access::Execute, Access::Read],
@@ -568,44 +584,56 @@ access = ["read"]
         let via_link = via_link.output().expect("failed to run cat");
         assert!(!via_link.status.success(), "the symlink escaped the policy");
 
-        let _ = remove_dir_all(&scratch);
+        let _ = fs::remove_dir_all(&scratch).await;
     }
 
-    #[test]
-    fn a_wildcard_without_a_match_is_skipped() {
+    #[tokio::test]
+    async fn a_wildcard_without_a_match_is_skipped() {
         let pattern = Path::new("/nonexistent-rsjudge-prefix/*/cc1");
-        let expanded = expand_pattern(pattern).expect("an unmatched wildcard failed");
+        let expanded = expand_pattern(pattern, None)
+            .await
+            .expect("an unmatched wildcard failed");
         assert!(expanded.is_empty());
     }
 
-    #[test]
-    fn glob_expands_stars_and_double_stars() {
+    #[tokio::test]
+    async fn glob_expands_stars_and_double_stars() {
         let root = temp_dir().join(format!("rsjudge-glob-test-{}", process::id()));
-        let _ = remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&root).await;
         let gcc = root
             .join("lib64")
             .join("gcc")
             .join("x86_64-linux-gnu")
             .join("16");
-        create_dir_all(&gcc).expect("failed to create the glob tree");
+        fs::create_dir_all(&gcc)
+            .await
+            .expect("failed to create the glob tree");
         let cc1 = gcc.join("cc1");
-        write(&cc1, b"x").expect("failed to write the fixture");
+        fs::write(&cc1, b"x")
+            .await
+            .expect("failed to write the fixture");
 
         let pattern = root.join("lib*/gcc/**/cc1");
-        let expanded = expand_pattern(&pattern).expect("failed to expand the glob");
+        let expanded = expand_pattern(&pattern, None)
+            .await
+            .expect("failed to expand the glob");
         assert_eq!(expanded, vec![cc1]);
 
-        let _ = remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&root).await;
     }
 
-    #[test]
-    fn tilde_expands_against_the_home_directory() {
+    #[tokio::test]
+    async fn tilde_expands_against_the_home_directory() {
         let root = temp_dir().join(format!("rsjudge-home-test-{}", process::id()));
-        let _ = remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&root).await;
         let tools = root.join(".nuget").join("packages").join("ilc").join("1.0");
-        create_dir_all(&tools).expect("failed to create the home tree");
+        fs::create_dir_all(&tools)
+            .await
+            .expect("failed to create the home tree");
         let ilc = tools.join("ilc");
-        write(&ilc, b"x").expect("failed to write the fixture");
+        fs::write(&ilc, b"x")
+            .await
+            .expect("failed to write the fixture");
 
         let expanded = expand_pattern_with_home(Path::new("~/.nuget/**/ilc"), Some(root.as_path()))
             .expect("failed to expand the home pattern");
@@ -617,6 +645,6 @@ access = ["read"]
 
         assert!(expand_pattern_with_home(Path::new("~/.nuget/**/ilc"), None).is_err());
 
-        let _ = remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&root).await;
     }
 }

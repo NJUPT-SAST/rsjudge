@@ -8,14 +8,17 @@
 //! the scores the configuration leaves open and checks that every referenced
 //! file exists.
 
-use std::collections::HashSet;
 use std::num::{NonZeroU32, NonZeroU64};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use tar::{Archive, EntryType};
-use tempfile::TempDir;
+use async_compression::tokio::bufread::ZstdDecoder;
+use async_tempfile::TempDir;
+use tar_codec::extract::{ExtractPolicy, SymlinkPolicy};
+use tar_codec::{Archive as _, TarArchive};
 use thiserror::Error;
+use tokio::fs::File;
+use tokio::io::BufReader;
 
 use crate::judger::request::cases::{CasesConfig, JudgeType, ResourceLimits, TaskType};
 
@@ -143,38 +146,55 @@ impl Problem {
     /// Returns an error when the archive cannot be read or extracted, when
     /// `problem.toml` is missing or cannot be parsed, when a case file it
     /// names is missing, or when its scores do not add up.
-    pub fn load(path: &Path) -> Result<Self, ProblemError> {
-        let dir = tempfile::Builder::new()
+    pub async fn load(path: &Path) -> Result<Self, ProblemError> {
+        let dir = TempDir::builder()
             .prefix("rsjudge-problem-")
-            .tempdir()
+            .create()
+            .await
             .map_err(|source| ProblemError::Archive {
                 path: path.to_owned(),
-                source,
+                source: tempfile_error(source),
             })?;
 
-        extract_archive(path, dir.path())?;
+        if let Err(error) = extract_archive(path, dir.dir_path()).await {
+            dir.drop_async().await;
+            return Err(error);
+        }
 
-        let config_path = dir.path().join("problem.toml");
+        let config_path = dir.dir_path().join("problem.toml");
 
-        if !config_path.is_file() {
+        if !tokio::fs::metadata(&config_path)
+            .await
+            .is_ok_and(|metadata| metadata.is_file())
+        {
+            dir.drop_async().await;
             return Err(ProblemError::Invalid(
                 "the archive has no problem.toml at its root".to_owned(),
             ));
         }
 
-        let text = std::fs::read_to_string(&config_path).map_err(|source| ProblemError::Read {
-            path: config_path.clone(),
-            source,
-        })?;
+        let text = tokio::fs::read_to_string(&config_path)
+            .await
+            .map_err(|source| ProblemError::Read {
+                path: config_path.clone(),
+                source,
+            })?;
         let config = toml::from_str(&text).map_err(|source| ProblemError::Parse {
             path: config_path,
             source,
         })?;
 
-        let mut problem = Self::from_config(dir.path(), config)?;
+        let mut problem = Self::from_config(dir.dir_path(), config).await?;
         problem._guard = Some(dir);
 
         Ok(problem)
+    }
+
+    /// Remove the extracted archive asynchronously.
+    pub async fn cleanup(self) {
+        if let Some(dir) = self._guard {
+            dir.drop_async().await;
+        }
     }
 
     /// Build a problem from an already parsed configuration.
@@ -183,9 +203,9 @@ impl Problem {
     ///
     /// Returns the same errors as [`load`](Self::load) for an inconsistent
     /// configuration or a missing file.
-    pub fn from_config(dir: &Path, config: CasesConfig) -> Result<Self, ProblemError> {
+    pub async fn from_config(dir: &Path, config: CasesConfig) -> Result<Self, ProblemError> {
         let limits = limits_of(&config.resource_limits);
-        validate_judge(dir, &config.judge)?;
+        validate_judge(dir, &config.judge).await?;
 
         let total_score = config.score.get();
         let task = match config.task {
@@ -203,8 +223,8 @@ impl Problem {
 
                 for (case, score) in cases.iter().zip(scores) {
                     resolved.push(ProblemCase {
-                        input: check_file(dir, &case.input, "input")?,
-                        answer: check_file(dir, &case.answer, "answer")?,
+                        input: check_file(dir, &case.input, "input").await?,
+                        answer: check_file(dir, &case.answer, "answer").await?,
                         score,
                     });
                 }
@@ -242,8 +262,8 @@ impl Problem {
                         }
 
                         cases.push(ProblemCase {
-                            input: check_file(dir, &case.input, "input")?,
-                            answer: check_file(dir, &case.answer, "answer")?,
+                            input: check_file(dir, &case.input, "input").await?,
+                            answer: check_file(dir, &case.answer, "answer").await?,
                             score: 0,
                         });
                     }
@@ -312,88 +332,87 @@ fn limits_of(limits: &ResourceLimits) -> ProblemLimits {
 ///
 /// The archive may hold regular files and directories only, every entry path
 /// stays inside `dest`, and no path appears twice.
-fn extract_archive(path: &Path, dest: &Path) -> Result<(), ProblemError> {
-    let file = std::fs::File::open(path).map_err(|source| archive_error(path, source))?;
-    let decoder =
-        zstd::stream::read::Decoder::new(file).map_err(|source| archive_error(path, source))?;
-    let mut archive = Archive::new(decoder);
-    let entries = archive
-        .entries()
+async fn extract_archive(path: &Path, dest: &Path) -> Result<(), ProblemError> {
+    let file = File::open(path)
+        .await
         .map_err(|source| archive_error(path, source))?;
-    let mut seen = HashSet::new();
+    let reader = BufReader::new(ZstdDecoder::new(BufReader::new(file)));
+    let archive = TarArchive::new(reader);
+    // `ExtractPolicy` rejects symbolic links, hard links, absolute paths,
+    // parent-directory components and platform prefixes; the remaining rules
+    // reject special members and overwrites/duplicates before creating them.
+    let policy = ExtractPolicy::default()
+        .symlink_policy(SymlinkPolicy::Reject)
+        .allow_hard_links(false)
+        .allow_overwrites(false);
 
-    for entry in entries {
-        let mut entry = entry.map_err(|source| archive_error(path, source))?;
-        let entry_path = entry
-            .path()
-            .map_err(|source| archive_error(path, source))?
-            .into_owned();
-        validate_entry_path(&entry_path)?;
-
-        let normalized = entry_path
-            .components()
-            .filter(|component| !matches!(component, Component::CurDir))
-            .collect::<PathBuf>();
-
-        if !seen.insert(normalized) {
-            return Err(ProblemError::Invalid(format!(
-                "the archive contains `{}` more than once",
-                entry_path.display()
-            )));
-        }
-
-        if !matches!(
-            entry.header().entry_type(),
-            EntryType::Regular | EntryType::Directory
-        ) {
-            return Err(ProblemError::Invalid(format!(
-                "the archive entry `{}` is not a regular file or directory",
-                entry_path.display()
-            )));
-        }
-
-        if !entry
-            .unpack_in(dest)
-            .map_err(|source| archive_error(path, source))?
-        {
-            return Err(ProblemError::Invalid(format!(
-                "the archive entry `{}` escapes the problem root",
-                entry_path.display()
-            )));
-        }
-    }
+    archive
+        .extract_in(dest, policy)
+        .await
+        .map_err(|error| extract_error(path, error))?;
 
     Ok(())
 }
 
-/// Reject an archive entry whose path leaves the problem root.
-fn validate_entry_path(path: &Path) -> Result<(), ProblemError> {
-    if path.is_absolute() {
-        return Err(ProblemError::Invalid(format!(
-            "the archive entry `{}` is absolute",
+/// Map an extraction error to the [`ProblemError`] the loader reports.
+fn extract_error<E: std::fmt::Display>(
+    path: &Path,
+    error: tar_codec::ExtractError<E>,
+) -> ProblemError {
+    use tar_codec::{ExtractError, ExtractPolicyViolation};
+
+    match error {
+        ExtractError::Archive(source) => {
+            archive_error(path, std::io::Error::other(source.to_string()))
+        }
+        ExtractError::PolicyViolation { violation, .. } => match violation {
+            ExtractPolicyViolation::SymbolicLink | ExtractPolicyViolation::HardLink => {
+                ProblemError::Invalid(format!(
+                    "the archive entry is not a regular file or directory: {violation}"
+                ))
+            }
+            ExtractPolicyViolation::NameRejected { value, .. } => {
+                let violation = ExtractPolicyViolation::NameRejected {
+                    context: "member path",
+                    value: value.clone(),
+                };
+                ProblemError::Invalid(format!(
+                    "the archive entry `{}` is not a valid path: {violation}",
+                    value
+                ))
+            }
+            ExtractPolicyViolation::NativeSymlinkCreationUnsupported => ProblemError::Invalid(
+                format!("the archive entry is not a regular file or directory: {violation}"),
+            ),
+        },
+        ExtractError::UnsafePath { value, .. } => ProblemError::Invalid(format!(
+            "the archive entry `{value}` leaves the problem root"
+        )),
+        ExtractError::UnsupportedMember { path, kind, .. } => ProblemError::Invalid(format!(
+            "the archive entry `{}` is not a regular file or directory ({kind:?})",
             path.display()
-        )));
-    }
-
-    if path.components().next().is_none() {
-        return Err(ProblemError::Invalid(
-            "the archive contains an entry with an empty path".to_owned(),
-        ));
-    }
-
-    for component in path.components() {
-        if matches!(
-            component,
-            Component::ParentDir | Component::RootDir | Component::Prefix(_)
-        ) {
-            return Err(ProblemError::Invalid(format!(
-                "the archive entry `{}` leaves the problem root",
-                path.display()
-            )));
+        )),
+        ExtractError::PathCollision { path } => ProblemError::Invalid(format!(
+            "the archive contains `{}` more than once",
+            path.display()
+        )),
+        ExtractError::InvalidLink { path, .. } => ProblemError::Invalid(format!(
+            "the archive entry `{}` is not a valid link",
+            path.display()
+        )),
+        ExtractError::Filesystem { source, .. } => archive_error(path, source),
+        ExtractError::BlockingTask(join) => {
+            archive_error(path, std::io::Error::other(join.to_string()))
         }
     }
+}
 
-    Ok(())
+/// Convert an `async-tempfile` error into the underlying I/O error.
+fn tempfile_error(error: async_tempfile::Error) -> std::io::Error {
+    match error {
+        async_tempfile::Error::Io(source) => source,
+        other => std::io::Error::other(other),
+    }
 }
 
 /// Build an archive error for `path`.
@@ -405,29 +424,32 @@ fn archive_error(path: &Path, source: std::io::Error) -> ProblemError {
 }
 
 /// Check that the files a judge references exist.
-fn validate_judge(dir: &Path, judge: &JudgeType) -> Result<(), ProblemError> {
+async fn validate_judge(dir: &Path, judge: &JudgeType) -> Result<(), ProblemError> {
     match judge {
         JudgeType::Classic => Ok(()),
         JudgeType::SpecialJudge { checker } => {
-            check_file(dir, checker, "checker")?;
+            check_file(dir, checker, "checker").await?;
             Ok(())
         }
         JudgeType::Interactive { interactor } => {
-            check_file(dir, interactor, "interactor")?;
+            check_file(dir, interactor, "interactor").await?;
             Ok(())
         }
     }
 }
 
 /// Resolve `path` against the problem directory and check that it is a file.
-fn check_file(dir: &Path, path: &Path, what: &str) -> Result<PathBuf, ProblemError> {
+async fn check_file(dir: &Path, path: &Path, what: &str) -> Result<PathBuf, ProblemError> {
     let resolved = if path.is_absolute() {
         path.to_owned()
     } else {
         dir.join(path)
     };
 
-    if !resolved.is_file() {
+    if !tokio::fs::metadata(&resolved)
+        .await
+        .is_ok_and(|metadata| metadata.is_file())
+    {
         return Err(ProblemError::Invalid(format!(
             "the {what} file `{}` does not exist",
             resolved.display()
@@ -485,33 +507,40 @@ fn resolve_scores(
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::path::{Path, PathBuf};
+    use std::io::Write as _;
+    use std::iter::repeat_n;
+    use std::path::PathBuf;
 
     use tempfile::TempDir;
+    use toml::from_str;
+    use zstd::stream::write::Encoder;
 
-    use super::{Problem, ProblemError, ProblemTask, validate_entry_path};
+    use super::{Problem, ProblemError, ProblemTask};
     use crate::judger::request::cases::CasesConfig;
 
-    fn touch(dir: &TempDir, name: &str) {
-        fs::write(dir.path().join(name), "").expect("failed to write a case file");
+    async fn touch(dir: &TempDir, name: &str) {
+        tokio::fs::write(dir.path().join(name), "")
+            .await
+            .expect("failed to write a case file");
     }
 
-    fn load(dir: &TempDir) -> Result<Problem, ProblemError> {
-        let text = fs::read_to_string(dir.path().join("problem.toml"))
+    async fn load(dir: &TempDir) -> Result<Problem, ProblemError> {
+        let text = tokio::fs::read_to_string(dir.path().join("problem.toml"))
+            .await
             .expect("failed to read the problem config");
-        let config: CasesConfig =
-            toml::from_str(&text).expect("failed to parse the problem config");
+        let config: CasesConfig = from_str(&text).expect("failed to parse the problem config");
 
-        Problem::from_config(dir.path(), config)
+        Problem::from_config(dir.path(), config).await
     }
 
-    fn problem(dir: &TempDir) -> Problem {
-        load(dir).expect("failed to load the problem")
+    async fn problem(dir: &TempDir) -> Problem {
+        load(dir).await.expect("failed to load the problem")
     }
 
-    fn write_config(dir: &TempDir, config: &str) {
-        fs::write(dir.path().join("problem.toml"), config).expect("failed to write the config");
+    async fn write_config(dir: &TempDir, config: &str) {
+        tokio::fs::write(dir.path().join("problem.toml"), config)
+            .await
+            .expect("failed to write the config");
     }
 
     fn simple_config(first_score: &str, second_score: &str) -> String {
@@ -542,11 +571,14 @@ answer = "2.ans"
         )
     }
 
-    fn write_archive_files(dir: &TempDir, files: &[(&str, &str)]) -> PathBuf {
+    async fn write_archive_files(dir: &TempDir, files: &[(&str, &str)]) -> PathBuf {
         let path = dir.path().join("problem.tar.zst");
-        let file = fs::File::create(&path).expect("failed to create the problem archive");
-        let encoder =
-            zstd::stream::write::Encoder::new(file, 0).expect("failed to start the compressor");
+        let file = tokio::fs::File::create(&path)
+            .await
+            .expect("failed to create the problem archive")
+            .into_std()
+            .await;
+        let encoder = Encoder::new(file, 0).expect("failed to start the compressor");
         let mut archive = tar::Builder::new(encoder);
 
         for (name, contents) in files {
@@ -565,8 +597,58 @@ answer = "2.ans"
         path
     }
 
-    #[test]
-    fn loads_a_problem_archive() {
+    /// A raw tar entry to build archives with member types the `tar` builder
+    /// refuses to write.
+    fn raw_entry(name: &str, kind: u8, data: &[u8], link: &str) -> Vec<u8> {
+        let mut header = [0u8; 512];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        header[100..108].copy_from_slice(b"0000644\0");
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        let size = format!("{:011o}\0", data.len());
+        header[124..136].copy_from_slice(size.as_bytes());
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[156] = kind;
+        if !link.is_empty() {
+            header[157..157 + link.len()].copy_from_slice(link.as_bytes());
+        }
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        header[148..156].copy_from_slice(b"        ");
+        let sum: u32 = header.iter().map(|&byte| u32::from(byte)).sum();
+        let checksum = format!("{sum:06o}\0 ");
+        header[148..156].copy_from_slice(checksum.as_bytes());
+
+        let mut entry = header.to_vec();
+        entry.extend_from_slice(data);
+        let pad = (512 - data.len() % 512) % 512;
+        entry.extend(repeat_n(0u8, pad));
+        entry
+    }
+
+    async fn write_raw_archive(dir: &TempDir, entries: &[(&str, u8, &[u8], &str)]) -> PathBuf {
+        let path = dir.path().join("problem.tar.zst");
+        let file = tokio::fs::File::create(&path)
+            .await
+            .expect("failed to create the problem archive")
+            .into_std()
+            .await;
+        let mut encoder = Encoder::new(file, 0).expect("failed to start the compressor");
+        for (name, kind, data, link) in entries {
+            encoder
+                .write_all(&raw_entry(name, *kind, data, link))
+                .expect("failed to write the raw tar entry");
+        }
+        encoder
+            .write_all(&[0u8; 1024])
+            .expect("failed to write the tar end marker");
+        encoder.finish().expect("failed to finish the compression");
+
+        path
+    }
+
+    #[tokio::test]
+    async fn loads_a_problem_archive() {
         let dir = TempDir::new().unwrap();
         let config = simple_config("", "");
         let archive = write_archive_files(
@@ -578,9 +660,12 @@ answer = "2.ans"
                 ("2.in", ""),
                 ("2.ans", ""),
             ],
-        );
+        )
+        .await;
 
-        let problem = Problem::load(&archive).expect("failed to load the problem archive");
+        let problem = Problem::load(&archive)
+            .await
+            .expect("failed to load the problem archive");
 
         assert_eq!(problem.total_score(), 100);
         let ProblemTask::Simple { cases } = problem.task() else {
@@ -589,36 +674,102 @@ answer = "2.ans"
         assert_eq!(cases.len(), 2);
     }
 
-    #[test]
-    fn rejects_an_archive_without_a_config() {
+    #[tokio::test]
+    async fn rejects_an_archive_without_a_config() {
         let dir = TempDir::new().unwrap();
-        let archive = write_archive_files(&dir, &[("1.in", ""), ("1.ans", "")]);
+        let archive = write_archive_files(&dir, &[("1.in", ""), ("1.ans", "")]).await;
 
-        let error = Problem::load(&archive).expect_err("an archive without a config loaded");
+        let error = Problem::load(&archive)
+            .await
+            .expect_err("an archive without a config loaded");
         assert!(
             error.to_string().contains("problem.toml"),
             "the error does not name the missing config: {error}"
         );
     }
 
-    #[test]
-    fn rejects_archive_paths_outside_the_root() {
-        assert!(validate_entry_path(Path::new("../escape")).is_err());
-        assert!(validate_entry_path(Path::new("/absolute")).is_err());
-        assert!(validate_entry_path(Path::new("nested/../../escape")).is_err());
-        assert!(validate_entry_path(Path::new("nested/1.in")).is_ok());
-        assert!(validate_entry_path(Path::new("./1.in")).is_ok());
+    #[tokio::test]
+    async fn rejects_archive_paths_outside_the_root() {
+        let dir = TempDir::new().unwrap();
+        let archive = write_raw_archive(&dir, &[("../escape", b'0', b"", "")]).await;
+        assert!(Problem::load(&archive).await.is_err());
+
+        let dir = TempDir::new().unwrap();
+        let archive = write_raw_archive(&dir, &[("/absolute", b'0', b"", "")]).await;
+        assert!(Problem::load(&archive).await.is_err());
+
+        let dir = TempDir::new().unwrap();
+        let archive = write_raw_archive(&dir, &[("nested/../../escape", b'0', b"", "")]).await;
+        assert!(Problem::load(&archive).await.is_err());
     }
 
-    #[test]
-    fn loads_simple_cases_and_divides_the_total_score() {
+    #[tokio::test]
+    async fn rejects_archive_links_and_special_members() {
         let dir = TempDir::new().unwrap();
-        write_config(&dir, &simple_config("", ""));
+        let archive = write_raw_archive(&dir, &[("link", b'2', b"", "problem.toml")]).await;
+        let error = Problem::load(&archive)
+            .await
+            .expect_err("a symbolic link was extracted");
+        assert!(
+            error
+                .to_string()
+                .contains("not a regular file or directory")
+        );
+
+        let dir = TempDir::new().unwrap();
+        let archive = write_raw_archive(&dir, &[("hard", b'1', b"", "problem.toml")]).await;
+        let error = Problem::load(&archive)
+            .await
+            .expect_err("a hard link was extracted");
+        assert!(
+            error
+                .to_string()
+                .contains("not a regular file or directory")
+        );
+
+        let dir = TempDir::new().unwrap();
+        let archive = write_raw_archive(&dir, &[("fifo", b'6', b"", "")]).await;
+        let error = Problem::load(&archive)
+            .await
+            .expect_err("a special member was extracted");
+        assert!(
+            error
+                .to_string()
+                .contains("not a regular file or directory")
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_duplicate_members() {
+        let dir = TempDir::new().unwrap();
+        let config = simple_config("", "");
+        let archive = write_raw_archive(
+            &dir,
+            &[
+                ("problem.toml", b'0', config.as_bytes(), ""),
+                ("1.in", b'0', b"", ""),
+                ("1.in", b'0', b"", ""),
+            ],
+        )
+        .await;
+        let error = Problem::load(&archive)
+            .await
+            .expect_err("a duplicate member was extracted");
+        assert!(
+            error.to_string().contains("more than once"),
+            "the error does not name the duplicate: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn loads_simple_cases_and_divides_the_total_score() {
+        let dir = TempDir::new().unwrap();
+        write_config(&dir, &simple_config("", "")).await;
         for name in ["1.in", "1.ans", "2.in", "2.ans"] {
-            touch(&dir, name);
+            touch(&dir, name).await;
         }
 
-        let problem = problem(&dir);
+        let problem = problem(&dir).await;
 
         assert_eq!(problem.total_score(), 100);
         assert_eq!(problem.limits().time.unwrap().as_millis(), 1000);
@@ -635,8 +786,8 @@ answer = "2.ans"
         assert!(cases[0].answer.ends_with("1.ans"));
     }
 
-    #[test]
-    fn loads_subtasks_with_their_own_scores() {
+    #[tokio::test]
+    async fn loads_subtasks_with_their_own_scores() {
         let dir = TempDir::new().unwrap();
         write_config(
             &dir,
@@ -648,7 +799,7 @@ judgeType = "classic"
 
 [resourceLimits]
 time = 1000
-memory = 256
+            memory = 256
 
 [task]
 taskType = "subtask"
@@ -667,12 +818,13 @@ score = 60
 input = "2.in"
 answer = "2.ans"
 "#,
-        );
+        )
+        .await;
         for name in ["1.in", "1.ans", "2.in", "2.ans"] {
-            touch(&dir, name);
+            touch(&dir, name).await;
         }
 
-        let problem = problem(&dir);
+        let problem = problem(&dir).await;
 
         let ProblemTask::Subtask { subtasks } = problem.task() else {
             panic!("a subtask task loaded as simple");
@@ -682,53 +834,57 @@ answer = "2.ans"
         assert_eq!(subtasks[1].score, 60);
     }
 
-    #[test]
-    fn rejects_a_missing_case_file() {
+    #[tokio::test]
+    async fn rejects_a_missing_case_file() {
         let dir = TempDir::new().unwrap();
-        write_config(&dir, &simple_config("", ""));
-        touch(&dir, "1.ans");
-        touch(&dir, "2.in");
-        touch(&dir, "2.ans");
+        write_config(&dir, &simple_config("", "")).await;
+        touch(&dir, "1.ans").await;
+        touch(&dir, "2.in").await;
+        touch(&dir, "2.ans").await;
 
-        let error = load(&dir).expect_err("a problem with a missing input loaded");
+        let error = load(&dir)
+            .await
+            .expect_err("a problem with a missing input loaded");
         assert!(
             error.to_string().contains("1.in"),
             "the error does not name the missing file: {error}"
         );
     }
 
-    #[test]
-    fn rejects_scores_that_do_not_add_up() {
+    #[tokio::test]
+    async fn rejects_scores_that_do_not_add_up() {
         let dir = TempDir::new().unwrap();
-        write_config(&dir, &simple_config("score = 40", "score = 50"));
+        write_config(&dir, &simple_config("score = 40", "score = 50")).await;
         for name in ["1.in", "1.ans", "2.in", "2.ans"] {
-            touch(&dir, name);
+            touch(&dir, name).await;
         }
 
-        let error = load(&dir).expect_err("a problem with mismatched scores loaded");
+        let error = load(&dir)
+            .await
+            .expect_err("a problem with mismatched scores loaded");
         assert!(
             error.to_string().contains("add up"),
             "the error does not mention the score total: {error}"
         );
     }
 
-    #[test]
-    fn rejects_a_mix_of_named_and_unnamed_case_scores() {
+    #[tokio::test]
+    async fn rejects_a_mix_of_named_and_unnamed_case_scores() {
         let dir = TempDir::new().unwrap();
-        write_config(&dir, &simple_config("score = 50", ""));
+        write_config(&dir, &simple_config("score = 50", "")).await;
         for name in ["1.in", "1.ans", "2.in", "2.ans"] {
-            touch(&dir, name);
+            touch(&dir, name).await;
         }
 
-        let error = load(&dir).expect_err("a mixed score problem loaded");
+        let error = load(&dir).await.expect_err("a mixed score problem loaded");
         assert!(
             error.to_string().contains("some cases"),
             "the error does not mention the mixed scores: {error}"
         );
     }
 
-    #[test]
-    fn rejects_a_case_score_inside_a_subtask() {
+    #[tokio::test]
+    async fn rejects_a_case_score_inside_a_subtask() {
         let dir = TempDir::new().unwrap();
         write_config(
             &dir,
@@ -753,19 +909,22 @@ input = "1.in"
 answer = "1.ans"
 score = 10
 "#,
-        );
-        touch(&dir, "1.in");
-        touch(&dir, "1.ans");
+        )
+        .await;
+        touch(&dir, "1.in").await;
+        touch(&dir, "1.ans").await;
 
-        let error = load(&dir).expect_err("a subtask case with a score loaded");
+        let error = load(&dir)
+            .await
+            .expect_err("a subtask case with a score loaded");
         assert!(
             error.to_string().contains("the subtask owns the score"),
             "the error does not explain the subtask score: {error}"
         );
     }
 
-    #[test]
-    fn zero_limits_mean_unlimited() {
+    #[tokio::test]
+    async fn zero_limits_mean_unlimited() {
         let dir = TempDir::new().unwrap();
         write_config(
             &dir,
@@ -786,19 +945,20 @@ taskType = "simple"
 input = "1.in"
 answer = "1.ans"
 "#,
-        );
-        touch(&dir, "1.in");
-        touch(&dir, "1.ans");
+        )
+        .await;
+        touch(&dir, "1.in").await;
+        touch(&dir, "1.ans").await;
 
-        let problem = problem(&dir);
+        let problem = problem(&dir).await;
 
         assert!(problem.limits().time.is_none());
         assert!(problem.limits().elapsed.is_none());
         assert!(problem.limits().memory.is_none());
     }
 
-    #[test]
-    fn rejects_a_missing_checker() {
+    #[tokio::test]
+    async fn rejects_a_missing_checker() {
         let dir = TempDir::new().unwrap();
         write_config(
             &dir,
@@ -820,11 +980,12 @@ taskType = "simple"
 input = "1.in"
 answer = "1.ans"
 "#,
-        );
-        touch(&dir, "1.in");
-        touch(&dir, "1.ans");
+        )
+        .await;
+        touch(&dir, "1.in").await;
+        touch(&dir, "1.ans").await;
 
-        let error = load(&dir).expect_err("a missing checker loaded");
+        let error = load(&dir).await.expect_err("a missing checker loaded");
         assert!(
             error.to_string().contains("checker"),
             "the error does not mention the checker: {error}"

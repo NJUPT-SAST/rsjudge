@@ -32,3 +32,14 @@ users! {
     pub fn builder() => "rsjudge-builder";
     pub fn runner() => "rsjudge-runner";
 }
+
+/// The home directory recorded for `user`, as `~` patterns expand it.
+///
+/// Returns `None` when the passwd entry has no home directory.
+#[must_use]
+pub fn home_dir(user: &User) -> Option<std::path::PathBuf> {
+    use uzers::os::unix::UserExt as _;
+
+    let home = user.home_dir();
+    (!home.as_os_str().is_empty()).then(|| home.to_path_buf())
+}

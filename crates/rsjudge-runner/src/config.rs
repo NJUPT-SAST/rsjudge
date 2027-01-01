@@ -572,13 +572,13 @@ fn apply_filter_flag(ctx: &mut ScmpFilterContext, flag: LinuxSeccompFilterFlag) 
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{from_value, json};
 
     use super::*;
 
     #[test]
     fn parse_default_action_and_errno() {
-        let config: SeccompConfig = serde_json::from_value(json!({
+        let config: SeccompConfig = from_value(json!({
             "defaultAction": { "action": "SCMP_ACT_ERRNO", "errnoRet": 38 },
         }))
         .expect("failed to parse");
@@ -595,7 +595,7 @@ mod tests {
 
     #[test]
     fn parse_arch_map() {
-        let config: SeccompConfig = serde_json::from_value(json!({
+        let config: SeccompConfig = from_value(json!({
             "defaultAction": { "action": "SCMP_ACT_ALLOW" },
             "archMap": [
                 {
@@ -621,7 +621,7 @@ mod tests {
 
     #[test]
     fn parse_syscall_with_args() {
-        let config: SeccompConfig = serde_json::from_value(json!({
+        let config: SeccompConfig = from_value(json!({
             "defaultAction": { "action": "SCMP_ACT_ALLOW" },
             "syscalls": [
                 {
@@ -651,7 +651,7 @@ mod tests {
 
     #[test]
     fn parse_includes_excludes_matchers() {
-        let config: SeccompConfig = serde_json::from_value(json!({
+        let config: SeccompConfig = from_value(json!({
             "defaultAction": { "action": "SCMP_ACT_ERRNO" },
             "syscalls": [
                 {
@@ -712,7 +712,7 @@ mod tests {
 
     #[test]
     fn build_filter_minimal() {
-        let config: SeccompConfig = serde_json::from_value(json!({
+        let config: SeccompConfig = from_value(json!({
             "defaultAction": { "action": "SCMP_ACT_ERRNO", "errnoRet": 38 },
             "syscalls": [
                 {

@@ -367,7 +367,8 @@ mod tests {
     use std::collections::HashMap;
 
     use indexmap::{IndexMap, indexmap};
-    use toml::toml;
+    use serde_json::{from_str as json_from_str, to_string_pretty};
+    use toml::{from_str, to_string, toml};
 
     use super::{CommandDef, ConfigDef, ExecType, LanguageDef};
 
@@ -409,16 +410,16 @@ mod tests {
 
         let languages = HashMap::from([("C".to_string(), c_def)]);
 
-        let json = serde_json::to_string_pretty(&languages).unwrap();
+        let json = to_string_pretty(&languages).unwrap();
 
         println!("{json}");
 
         println!(
             "{:#?}",
-            serde_json::from_str::<HashMap<String, LanguageDef>>(&json).unwrap()
+            json_from_str::<HashMap<String, LanguageDef>>(&json).unwrap()
         );
 
-        let toml = toml::to_string(&languages).unwrap();
+        let toml = to_string(&languages).unwrap();
         println!("{toml}");
     }
 
@@ -470,7 +471,7 @@ mod tests {
             "C++20" = "-std=c++20"
         };
 
-        let languages: HashMap<String, LanguageDef> = toml::from_str(&toml.to_string()).unwrap();
+        let languages: HashMap<String, LanguageDef> = from_str(&toml.to_string()).unwrap();
 
         println!("{languages:#?}");
     }
@@ -478,7 +479,7 @@ mod tests {
     #[test]
     fn deserialize_config_demo() {
         let input = include_str!("../../../../config-demo/executors.toml");
-        let output = toml::from_str::<IndexMap<String, LanguageDef>>(input).unwrap();
+        let output = from_str::<IndexMap<String, LanguageDef>>(input).unwrap();
 
         println!("{output:#?}");
 
@@ -501,7 +502,7 @@ mod tests {
 
     #[test]
     fn deserializes_env_and_reject_rules() {
-        let languages: HashMap<String, LanguageDef> = toml::from_str(
+        let languages: HashMap<String, LanguageDef> = from_str(
             r#"
 [C]
 exec_type = "source_code"
@@ -534,7 +535,7 @@ env = { STAGE = "run" }
 
     #[test]
     fn rejects_an_invalid_reject_pattern_at_load() {
-        let error = toml::from_str::<HashMap<String, LanguageDef>>(
+        let error = from_str::<HashMap<String, LanguageDef>>(
             r#"
 [C]
 exec_type = "source_code"
