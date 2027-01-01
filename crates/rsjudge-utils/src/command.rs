@@ -3,9 +3,10 @@
 //! Functions for working with [`tokio::process::Command`].
 
 use std::io::{self, ErrorKind};
-use std::iter;
+use std::iter::once;
 use std::process::{ExitStatus, Output, Stdio};
 
+use shell_words::join;
 use thiserror::Error;
 use tokio::process::Command;
 
@@ -24,11 +25,11 @@ use tokio::process::Command;
 #[must_use = "this function returns the formatted command"]
 pub fn display_cmd(cmd: &Command) -> String {
     let cmd = cmd.as_std();
-    let args = iter::once(cmd.get_program())
+    let args = once(cmd.get_program())
         .chain(cmd.get_args())
         .map(|arg| arg.to_string_lossy());
 
-    shell_words::join(args)
+    join(args)
 }
 
 /// Error type for failed command execution.

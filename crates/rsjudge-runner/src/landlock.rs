@@ -17,10 +17,12 @@
 //! does not provide them fails the sandbox closed, so no submission runs
 //! without the policy its configuration asks for.
 
+use std::io;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
-use std::{io, str};
+use std::str::from_utf8;
 
+use glob::glob;
 use landlock::{
     ABI, Access as _, AccessFs, BitFlags, CompatLevel, Compatible as _, PathBeneath, PathFd,
     Ruleset, RulesetAttr as _, RulesetCreated, RulesetCreatedAttr as _,
@@ -28,6 +30,7 @@ use landlock::{
 use serde::{Deserialize, Serialize};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+use tokio::task::spawn_blocking;
 
 use crate::error::Result;
 
@@ -258,7 +261,7 @@ pub async fn expand_pattern(pattern: &Path, home: Option<&Path>) -> io::Result<V
     let pattern = pattern.to_owned();
     let home = home.map(Path::to_owned);
 
-    tokio::task::spawn_blocking(move || expand_pattern_with_home(&pattern, home.as_deref()))
+    spawn_blocking(move || expand_pattern_with_home(&pattern, home.as_deref()))
         .await
         .map_err(io::Error::other)?
 }
@@ -301,7 +304,7 @@ fn expand_pattern_with_home(pattern: &Path, home: Option<&Path>) -> io::Result<V
         return Ok(vec![expanded]);
     }
 
-    let matches = glob::glob(&resolved).map_err(|err| {
+    let matches = glob(&resolved).map_err(|err| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("invalid allow_exec pattern `{}`: {err}", pattern.display()),
@@ -395,7 +398,7 @@ pub async fn interpreter_of(path: &Path) -> io::Result<Option<PathBuf>> {
         let mut raw = vec![0u8; usize::try_from(size).unwrap_or(0)];
         file.read_exact(&mut raw).await?;
         let end = raw.iter().position(|&byte| byte == 0).unwrap_or(raw.len());
-        let text = str::from_utf8(&raw[..end])
+        let text = from_utf8(&raw[..end])
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         return Ok(Some(PathBuf::from(text)));
     }
@@ -408,10 +411,12 @@ mod tests {
     use std::env::temp_dir;
     use std::os::unix::process::CommandExt as _;
     use std::path::{Path, PathBuf};
-    use std::process::{self, Command};
+    use std::process::{Command, id};
 
     use landlock::{AccessFs, BitFlags};
-    use tokio::fs;
+    use tokio::fs::{
+        canonicalize, create_dir_all, remove_dir_all, remove_file, symlink, try_exists, write,
+    };
     use toml::{from_str, to_string};
 
     use super::{
@@ -489,12 +494,10 @@ access = ["read"]
 
     #[tokio::test]
     async fn interpreter_of_a_script_is_none() {
-        let path = temp_dir().join(format!("rsjudge-elf-test-{}.txt", process::id()));
-        fs::write(&path, b"not an elf")
-            .await
-            .expect("failed to write");
+        let path = temp_dir().join(format!("rsjudge-elf-test-{}.txt", id()));
+        write(&path, b"not an elf").await.expect("failed to write");
         let result = interpreter_of(&path).await.expect("failed to read");
-        let _ = fs::remove_file(&path).await;
+        let _ = remove_file(&path).await;
         assert!(result.is_none());
     }
 
@@ -511,7 +514,7 @@ access = ["read"]
     #[tokio::test]
     async fn a_missing_grant_path_is_refused() {
         let path = temp_dir().join("rsjudge-landlock-missing-path");
-        let _ = fs::remove_dir_all(&path).await;
+        let _ = remove_dir_all(&path).await;
         assert!(
             LandlockSandbox::prepare(&[Grant {
                 path,
@@ -524,32 +527,32 @@ access = ["read"]
 
     #[tokio::test]
     async fn a_sandbox_denies_an_ungranted_path_and_its_symlink() {
-        let scratch = temp_dir().join(format!("rsjudge-landlock-test-{}", process::id()));
-        let _ = fs::remove_dir_all(&scratch).await;
-        fs::create_dir_all(&scratch)
+        let scratch = temp_dir().join(format!("rsjudge-landlock-test-{}", id()));
+        let _ = remove_dir_all(&scratch).await;
+        create_dir_all(&scratch)
             .await
             .expect("failed to create the scratch directory");
         let secret = scratch.join("answer.txt");
-        fs::write(&secret, "secret\n")
+        write(&secret, "secret\n")
             .await
             .expect("failed to write the secret");
         let link = scratch.join("link.txt");
-        fs::symlink(&secret, &link)
+        symlink(&secret, &link)
             .await
             .expect("failed to create the symlink");
 
         let mut grants = Vec::new();
         for path in ["/usr", "/lib", "/lib64", "/etc", "/opt"] {
-            if fs::try_exists(path).await.unwrap_or(false) {
+            if try_exists(path).await.unwrap_or(false) {
                 grants.push(Grant {
                     path: PathBuf::from(path),
                     access: vec![Access::Read],
                 });
             }
         }
-        let cat = match fs::canonicalize("/bin/cat").await {
+        let cat = match canonicalize("/bin/cat").await {
             Ok(path) => path,
-            Err(_) => fs::canonicalize("/usr/bin/cat")
+            Err(_) => canonicalize("/usr/bin/cat")
                 .await
                 .expect("cat is not available"),
         };
@@ -584,7 +587,7 @@ access = ["read"]
         let via_link = via_link.output().expect("failed to run cat");
         assert!(!via_link.status.success(), "the symlink escaped the policy");
 
-        let _ = fs::remove_dir_all(&scratch).await;
+        let _ = remove_dir_all(&scratch).await;
     }
 
     #[tokio::test]
@@ -598,18 +601,18 @@ access = ["read"]
 
     #[tokio::test]
     async fn glob_expands_stars_and_double_stars() {
-        let root = temp_dir().join(format!("rsjudge-glob-test-{}", process::id()));
-        let _ = fs::remove_dir_all(&root).await;
+        let root = temp_dir().join(format!("rsjudge-glob-test-{}", id()));
+        let _ = remove_dir_all(&root).await;
         let gcc = root
             .join("lib64")
             .join("gcc")
             .join("x86_64-linux-gnu")
             .join("16");
-        fs::create_dir_all(&gcc)
+        create_dir_all(&gcc)
             .await
             .expect("failed to create the glob tree");
         let cc1 = gcc.join("cc1");
-        fs::write(&cc1, b"x")
+        write(&cc1, b"x")
             .await
             .expect("failed to write the fixture");
 
@@ -619,19 +622,19 @@ access = ["read"]
             .expect("failed to expand the glob");
         assert_eq!(expanded, vec![cc1]);
 
-        let _ = fs::remove_dir_all(&root).await;
+        let _ = remove_dir_all(&root).await;
     }
 
     #[tokio::test]
     async fn tilde_expands_against_the_home_directory() {
-        let root = temp_dir().join(format!("rsjudge-home-test-{}", process::id()));
-        let _ = fs::remove_dir_all(&root).await;
+        let root = temp_dir().join(format!("rsjudge-home-test-{}", id()));
+        let _ = remove_dir_all(&root).await;
         let tools = root.join(".nuget").join("packages").join("ilc").join("1.0");
-        fs::create_dir_all(&tools)
+        create_dir_all(&tools)
             .await
             .expect("failed to create the home tree");
         let ilc = tools.join("ilc");
-        fs::write(&ilc, b"x")
+        write(&ilc, b"x")
             .await
             .expect("failed to write the fixture");
 
@@ -645,6 +648,6 @@ access = ["read"]
 
         assert!(expand_pattern_with_home(Path::new("~/.nuget/**/ilc"), None).is_err());
 
-        let _ = fs::remove_dir_all(&root).await;
+        let _ = remove_dir_all(&root).await;
     }
 }

@@ -2,8 +2,11 @@
 
 //! Errors a pipeline run can fail with.
 
+use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
+
+use rsjudge_runner as runner;
 
 /// An error that prevented the pipeline from producing a [`CaseOutcome`].
 ///
@@ -32,11 +35,11 @@ pub enum PipelineError {
 
     /// Writing the source, the input or the output files failed.
     #[error("the run directory could not be prepared: {0}")]
-    Io(#[from] std::io::Error),
+    Io(#[from] io::Error),
 
     /// The runner refused the sandbox or failed to spawn the child.
     #[error(transparent)]
-    Runner(#[from] rsjudge_runner::Error),
+    Runner(#[from] runner::Error),
 
     /// A command template could not be rendered.
     #[error("rendering the {step} command failed: {message}")]
@@ -73,7 +76,7 @@ pub enum PipelineError {
 
         /// The underlying I/O error.
         #[source]
-        source: std::io::Error,
+        source: io::Error,
     },
 
     /// Comparing the output with the answer failed.
@@ -87,7 +90,7 @@ pub enum PipelineError {
 
         /// The underlying I/O error.
         #[source]
-        source: std::io::Error,
+        source: io::Error,
     },
 
     /// The blocking execution task panicked.

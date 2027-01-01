@@ -11,6 +11,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use async_tempfile::{TempDir, TempFile};
+use tokio::fs::write;
 use tokio::io::AsyncWriteExt as _;
 
 /// A run directory, removed when the last handle to it drops.
@@ -55,7 +56,7 @@ impl Workspace {
     /// Returns an error when the file cannot be written.
     pub async fn write(&self, name: &str, contents: impl AsRef<[u8]>) -> io::Result<PathBuf> {
         let path = self.join(name);
-        tokio::fs::write(&path, contents).await?;
+        write(&path, contents).await?;
 
         Ok(path)
     }
@@ -130,7 +131,7 @@ fn tempfile_error(error: async_tempfile::Error) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use tokio::fs;
+    use tokio::fs::read_to_string;
 
     use super::Workspace;
 
@@ -146,7 +147,7 @@ mod tests {
         assert!(path.starts_with(workspace.path()));
         assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("c"));
         assert_eq!(
-            fs::read_to_string(&path)
+            read_to_string(&path)
                 .await
                 .expect("failed to read the source"),
             "int main(void) { return 0; }"
@@ -172,7 +173,7 @@ mod tests {
 
         assert!(path.starts_with(workspace.path()));
         assert_eq!(
-            fs::read_to_string(&path)
+            read_to_string(&path)
                 .await
                 .expect("failed to read the source"),
             "int main(void) { return 0; }"

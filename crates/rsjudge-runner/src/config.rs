@@ -16,7 +16,11 @@
 //! box.
 
 use std::collections::HashSet;
+use std::ffi::{c_ushort, c_void};
 use std::io;
+use std::mem::size_of;
+use std::num::NonZero;
+use std::os::fd::AsFd as _;
 use std::path::PathBuf;
 use std::ptr::NonNull;
 
@@ -24,6 +28,11 @@ use capctl::{Cap, CapSet, CapState};
 use libseccomp::{
     ScmpAction, ScmpArch, ScmpArgCompare, ScmpCompareOp, ScmpFilterContext, ScmpSyscall,
 };
+use nix::libc::{PR_SET_SECCOMP, SECCOMP_MODE_FILTER, prctl, sock_filter, sock_fprog};
+use nix::sys::memfd::{MFdFlags, memfd_create};
+use nix::sys::mman::{MapFlags, ProtFlags, mmap, munmap};
+use nix::sys::prctl::set_no_new_privs;
+use nix::unistd::{Whence, lseek};
 use oci_spec::runtime::{Arch, LinuxSeccompArg, LinuxSeccompFilterFlag, LinuxSeccompOperator};
 use serde::{Deserialize, Serialize};
 
@@ -288,7 +297,7 @@ impl SeccompConfig {
 #[derive(Debug)]
 pub struct SeccompFilter {
     /// Start of the read-only private mapping holding the BPF bytecode.
-    mapping: NonNull<core::ffi::c_void>,
+    mapping: NonNull<c_void>,
 
     /// Mapping length in bytes (always a multiple of `sock_filter`).
     len: usize,
@@ -319,13 +328,6 @@ impl SeccompFilter {
 
     /// Compile `config` into a loadable BPF program.
     fn compile(config: &SeccompConfig, effective_caps: &CapSet) -> Result<Self> {
-        use std::num::NonZeroUsize;
-        use std::os::fd::AsFd;
-
-        use nix::sys::memfd::{MFdFlags, memfd_create};
-        use nix::sys::mman::{MapFlags, ProtFlags, mmap};
-        use nix::unistd::{Whence, lseek};
-
         let ctx = config.build_filter_with_caps(effective_caps)?;
 
         let memfd =
@@ -334,7 +336,7 @@ impl SeccompFilter {
 
         // The export size is the memfd's file size.
         let len = lseek(memfd.as_fd(), 0, Whence::SeekEnd).map_err(io::Error::other)? as usize;
-        let len = NonZeroUsize::new(len)
+        let len = NonZero::new(len)
             .ok_or_else(|| io::Error::other("libseccomp exported an empty BPF program"))?;
 
         // SAFETY: `memfd` contains the bytecode just exported; the mapping is
@@ -371,21 +373,17 @@ impl SeccompFilter {
     ///
     /// Returns an `io::Error` if either `prctl` call fails.
     pub fn load(&self) -> io::Result<()> {
-        use std::ffi::c_ushort;
-
-        use nix::libc::{PR_SET_SECCOMP, SECCOMP_MODE_FILTER, prctl, sock_filter, sock_fprog};
-
         // PR_SET_NO_NEW_PRIVS is required to load a seccomp filter without
         // CAP_SYS_ADMIN.
-        nix::sys::prctl::set_no_new_privs().map_err(io::Error::from)?;
+        set_no_new_privs().map_err(io::Error::from)?;
 
         debug_assert_eq!(
-            self.len % std::mem::size_of::<sock_filter>(),
+            self.len % size_of::<sock_filter>(),
             0,
             "BPF bytecode length must be a multiple of sock_filter",
         );
         let mut fprog = sock_fprog {
-            len: (self.len / std::mem::size_of::<sock_filter>()) as c_ushort,
+            len: (self.len / size_of::<sock_filter>()) as c_ushort,
             filter: self.mapping.as_ptr() as *mut sock_filter,
         };
 
@@ -403,7 +401,7 @@ impl Drop for SeccompFilter {
         // `from_config`, used until the filter is dropped. The child's copy
         // is released by `execve`, so this only ever runs in the parent.
         unsafe {
-            let _ = nix::sys::mman::munmap(self.mapping, self.len);
+            let _ = munmap(self.mapping, self.len);
         }
     }
 }

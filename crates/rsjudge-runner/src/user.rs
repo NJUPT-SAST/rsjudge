@@ -5,8 +5,10 @@
 //! All functions return a reference to a static instance of [`uzers::User`] if
 //! succeeded.
 
+use std::path::PathBuf;
 use std::sync::LazyLock;
 
+use uzers::os::unix::UserExt as _;
 use uzers::{User, get_user_by_name};
 
 /// Generate functions to get user instances.
@@ -37,9 +39,7 @@ users! {
 ///
 /// Returns `None` when the passwd entry has no home directory.
 #[must_use]
-pub fn home_dir(user: &User) -> Option<std::path::PathBuf> {
-    use uzers::os::unix::UserExt as _;
-
+pub fn home_dir(user: &User) -> Option<PathBuf> {
     let home = user.home_dir();
     (!home.as_os_str().is_empty()).then(|| home.to_path_buf())
 }

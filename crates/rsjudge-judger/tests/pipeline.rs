@@ -16,7 +16,7 @@ use rsjudge_runner::{Access, AllowRule, LandlockConfig, PhasePolicy, SeccompConf
 use rsjudge_traits::language::config::LanguageDef;
 use serde_json::{from_value, json};
 use tempfile::TempDir;
-use tokio::fs;
+use tokio::fs::{File, write};
 use toml::from_str;
 use zstd::stream::write::Encoder;
 
@@ -206,7 +206,7 @@ async fn a_denied_path_fails_the_open() {
     // A secret file outside every path the policy grants.
     let secret_dir = TempDir::new().expect("failed to create the secret directory");
     let secret = secret_dir.path().join("answer.txt");
-    fs::write(&secret, "secret\n")
+    write(&secret, "secret\n")
         .await
         .expect("failed to write the secret");
     let source = format!(
@@ -297,7 +297,7 @@ fn dotnet_available() -> bool {
 
 async fn write_archive(dir: &TempDir, name: &str, files: &[(&str, &str)]) -> PathBuf {
     let path = dir.path().join(name);
-    let file = fs::File::create(&path)
+    let file = File::create(&path)
         .await
         .expect("failed to create the problem archive")
         .into_std()

@@ -35,7 +35,7 @@ pub enum Error {
 
     /// A wrapper for [`std::io::Error`].
     #[error(transparent)]
-    Io(std::io::Error),
+    Io(io::Error),
 
     #[error("Time limit exceeded")]
     TimeLimitExceeded(#[cfg(debug_assertions)] (ExitStatus, ResourceUsage)),

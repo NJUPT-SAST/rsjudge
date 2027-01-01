@@ -22,8 +22,6 @@ nix = { version = "0.32.0", features = [
     "process",
     "fs",
     "mman",
-    "ptrace",
-    "uio",
     "signal",
 ] }
 oci-spec = "0.10.0"

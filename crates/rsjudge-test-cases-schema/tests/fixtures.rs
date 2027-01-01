@@ -12,21 +12,19 @@ use std::path::{Path, PathBuf};
 
 use rsjudge_test_cases_schema::{CasesConfig, JudgeType, TaskType};
 use serde_json::{from_str as json_from_str, to_value};
-use tokio::fs;
+use tokio::fs::{canonicalize, read_to_string};
 use toml::from_str;
 
 /// The fixture directory of the submodule.
 async fn fixtures() -> PathBuf {
-    fs::canonicalize(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/test-cases-schema/out"),
-    )
-    .await
-    .unwrap_or_else(|source| {
-        panic!(
-            "the fixture directory of the `schemas/test-cases-schema` submodule is missing \
+    canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/test-cases-schema/out"))
+        .await
+        .unwrap_or_else(|source| {
+            panic!(
+                "the fixture directory of the `schemas/test-cases-schema` submodule is missing \
              ({source}); run `git submodule update --init --recursive` first"
-        )
-    })
+            )
+        })
 }
 
 /// The fixtures and the judge and task types each one exercises.
@@ -60,7 +58,7 @@ async fn every_toml_fixture_deserializes() {
 
     for (name, judge, task) in FIXTURES {
         let path = dir.join(format!("{name}.toml"));
-        let text = fs::read_to_string(&path)
+        let text = read_to_string(&path)
             .await
             .unwrap_or_else(|source| panic!("cannot read {}: {source}", path.display()));
         let config: CasesConfig = from_str(&text)
@@ -77,7 +75,7 @@ async fn every_json_fixture_deserializes() {
 
     for (name, judge, task) in FIXTURES {
         let path = dir.join(format!("{name}.json"));
-        let text = fs::read_to_string(&path)
+        let text = read_to_string(&path)
             .await
             .unwrap_or_else(|source| panic!("cannot read {}: {source}", path.display()));
         let config: CasesConfig = json_from_str(&text)
@@ -96,10 +94,10 @@ async fn json_and_toml_fixtures_agree() {
         let toml_path = dir.join(format!("{name}.toml"));
         let json_path = dir.join(format!("{name}.json"));
 
-        let toml_text = fs::read_to_string(&toml_path)
+        let toml_text = read_to_string(&toml_path)
             .await
             .unwrap_or_else(|source| panic!("cannot read {}: {source}", toml_path.display()));
-        let json_text = fs::read_to_string(&json_path)
+        let json_text = read_to_string(&json_path)
             .await
             .unwrap_or_else(|source| panic!("cannot read {}: {source}", json_path.display()));
 
