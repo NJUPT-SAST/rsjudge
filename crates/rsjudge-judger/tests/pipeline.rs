@@ -3,6 +3,7 @@
 //! End-to-end tests of the pipeline: compile a fixture, run it under the
 //! sandbox, and inspect the report.
 
+use std::assert_matches;
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
@@ -193,7 +194,7 @@ async fn a_compile_error_reports_the_compiler_output() {
         "the compiler reported nothing: {}",
         compile.stderr
     );
-    assert!(outcome.execution.is_none(), "a broken program ran");
+    assert_matches!(outcome.execution, None, "a broken program ran");
 }
 
 #[tokio::test]
@@ -556,10 +557,7 @@ command = "/usr/bin/rsjudge-missing-runtime-xyz {src_file}"
         .await
         .expect_err("a missing runtime was accepted");
 
-    assert!(
-        matches!(error, PipelineError::MissingRuntime { .. }),
-        "the pipeline returned another error: {error}"
-    );
+    assert_matches!(error, PipelineError::MissingRuntime { .. });
 }
 
 #[tokio::test]
@@ -632,7 +630,7 @@ command = "/bin/cat {src_file}"
     let compile = outcome.compile.expect("no compile report");
     assert!(!compile.success);
     assert_eq!(compile.stderr, "code violation");
-    assert!(outcome.execution.is_none());
+    assert_matches!(outcome.execution, None);
 }
 
 #[tokio::test]
@@ -679,5 +677,5 @@ async fn a_csharp_directive_line_is_rejected_before_compilation() {
     let compile = outcome.compile.expect("no compile report");
     assert!(!compile.success);
     assert_eq!(compile.stderr, "code violation");
-    assert!(outcome.execution.is_none());
+    assert_matches!(outcome.execution, None);
 }

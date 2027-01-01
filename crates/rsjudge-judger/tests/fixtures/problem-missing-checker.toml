@@ -1,0 +1,16 @@
+score = 100
+
+[judge]
+judgeType = "special-judge"
+checker = "checker"
+
+[resourceLimits]
+time = 1000
+memory = 256
+
+[task]
+taskType = "simple"
+
+[[task.cases]]
+input = "1.in"
+answer = "1.ans"

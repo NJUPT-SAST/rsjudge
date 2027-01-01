@@ -570,6 +570,8 @@ fn apply_filter_flag(ctx: &mut ScmpFilterContext, flag: LinuxSeccompFilterFlag) 
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use serde_json::{from_value, json};
 
     use super::*;
@@ -587,8 +589,8 @@ mod tests {
                 errno_ret: Some(38)
             }
         );
-        assert!(config.architectures.is_none());
-        assert!(config.syscalls.is_none());
+        assert_matches!(config.architectures, None);
+        assert_matches!(config.syscalls, None);
     }
 
     #[test]

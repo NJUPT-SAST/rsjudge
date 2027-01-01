@@ -408,6 +408,7 @@ pub async fn interpreter_of(path: &Path) -> io::Result<Option<PathBuf>> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::env::temp_dir;
     use std::os::unix::process::CommandExt as _;
     use std::path::{Path, PathBuf};
@@ -498,7 +499,7 @@ access = ["read"]
         write(&path, b"not an elf").await.expect("failed to write");
         let result = interpreter_of(&path).await.expect("failed to read");
         let _ = remove_file(&path).await;
-        assert!(result.is_none());
+        assert_matches!(result, None);
     }
 
     #[test]
@@ -515,12 +516,12 @@ access = ["read"]
     async fn a_missing_grant_path_is_refused() {
         let path = temp_dir().join("rsjudge-landlock-missing-path");
         let _ = remove_dir_all(&path).await;
-        assert!(
+        assert_matches!(
             LandlockSandbox::prepare(&[Grant {
                 path,
                 access: vec![Access::Read],
-            }])
-            .is_err(),
+            }]),
+            Err(_),
             "a missing grant path was accepted"
         );
     }
@@ -646,7 +647,10 @@ access = ["read"]
             .expect("a literal home pattern failed");
         assert_eq!(unknown, vec![root.join(".nuget").join("ilc")]);
 
-        assert!(expand_pattern_with_home(Path::new("~/.nuget/**/ilc"), None).is_err());
+        assert_matches!(
+            expand_pattern_with_home(Path::new("~/.nuget/**/ilc"), None),
+            Err(_)
+        );
 
         let _ = remove_dir_all(&root).await;
     }

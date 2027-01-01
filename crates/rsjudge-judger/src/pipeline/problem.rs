@@ -501,10 +501,10 @@ fn resolve_scores(
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write as _;
-    use std::iter::repeat_n;
+    use std::assert_matches;
     use std::path::PathBuf;
 
+    use tar::{Builder, EntryType, Header};
     use tempfile::TempDir;
     use tokio::fs::{File, read_to_string, write};
     use toml::from_str;
@@ -512,6 +512,24 @@ mod tests {
 
     use super::{Problem, ProblemError, ProblemTask};
     use crate::judger::request::cases::CasesConfig;
+
+    macro_rules! fixture {
+        ($name:literal) => {
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/",
+                $name
+            ))
+        };
+    }
+
+    const PROBLEM_SIMPLE: &str = fixture!("problem-simple.toml");
+    const PROBLEM_SCORES_MISMATCH: &str = fixture!("problem-scores-mismatch.toml");
+    const PROBLEM_MIXED_SCORES: &str = fixture!("problem-mixed-scores.toml");
+    const PROBLEM_SUBTASK_SCORES: &str = fixture!("problem-subtask-scores.toml");
+    const PROBLEM_SUBTASK_CASE_SCORE: &str = fixture!("problem-subtask-case-score.toml");
+    const PROBLEM_UNLIMITED: &str = fixture!("problem-unlimited.toml");
+    const PROBLEM_MISSING_CHECKER: &str = fixture!("problem-missing-checker.toml");
 
     async fn touch(dir: &TempDir, name: &str) {
         write(dir.path().join(name), "")
@@ -538,34 +556,6 @@ mod tests {
             .expect("failed to write the config");
     }
 
-    fn simple_config(first_score: &str, second_score: &str) -> String {
-        format!(
-            r#"
-score = 100
-
-[judge]
-judgeType = "classic"
-
-[resourceLimits]
-time = 1000
-memory = 256
-
-[task]
-taskType = "simple"
-
-[[task.cases]]
-input = "1.in"
-answer = "1.ans"
-{first_score}
-
-[[task.cases]]
-input = "2.in"
-answer = "2.ans"
-{second_score}
-"#
-        )
-    }
-
     async fn write_archive_files(dir: &TempDir, files: &[(&str, &str)]) -> PathBuf {
         let path = dir.path().join("problem.tar.zst");
         let file = File::create(&path)
@@ -574,10 +564,10 @@ answer = "2.ans"
             .into_std()
             .await;
         let encoder = Encoder::new(file, 0).expect("failed to start the compressor");
-        let mut archive = tar::Builder::new(encoder);
+        let mut archive = Builder::new(encoder);
 
         for (name, contents) in files {
-            let mut header = tar::Header::new_gnu();
+            let mut header = Header::new_gnu();
             header.set_size(u64::try_from(contents.len()).expect("the entry fits in a tar header"));
             header.set_mode(0o644);
             header.set_cksum();
@@ -592,51 +582,42 @@ answer = "2.ans"
         path
     }
 
-    /// A raw tar entry to build archives with member types the `tar` builder
-    /// refuses to write.
-    fn raw_entry(name: &str, kind: u8, data: &[u8], link: &str) -> Vec<u8> {
-        let mut header = [0u8; 512];
-        header[..name.len()].copy_from_slice(name.as_bytes());
-        header[100..108].copy_from_slice(b"0000644\0");
-        header[108..116].copy_from_slice(b"0000000\0");
-        header[116..124].copy_from_slice(b"0000000\0");
-        let size = format!("{:011o}\0", data.len());
-        header[124..136].copy_from_slice(size.as_bytes());
-        header[136..148].copy_from_slice(b"00000000000\0");
-        header[156] = kind;
-        if !link.is_empty() {
-            header[157..157 + link.len()].copy_from_slice(link.as_bytes());
-        }
-        header[257..263].copy_from_slice(b"ustar\0");
-        header[263..265].copy_from_slice(b"00");
-        header[148..156].copy_from_slice(b"        ");
-        let sum: u32 = header.iter().map(|&byte| u32::from(byte)).sum();
-        let checksum = format!("{sum:06o}\0 ");
-        header[148..156].copy_from_slice(checksum.as_bytes());
-
-        let mut entry = header.to_vec();
-        entry.extend_from_slice(data);
-        let pad = (512 - data.len() % 512) % 512;
-        entry.extend(repeat_n(0u8, pad));
-        entry
-    }
-
-    async fn write_raw_archive(dir: &TempDir, entries: &[(&str, u8, &[u8], &str)]) -> PathBuf {
+    /// Build an archive with member types and names the high-level `tar`
+    /// helpers reject, such as links, special files and paths outside the root.
+    async fn write_raw_archive(
+        dir: &TempDir,
+        entries: &[(&str, EntryType, &[u8], &str)],
+    ) -> PathBuf {
         let path = dir.path().join("problem.tar.zst");
         let file = File::create(&path)
             .await
             .expect("failed to create the problem archive")
             .into_std()
             .await;
-        let mut encoder = Encoder::new(file, 0).expect("failed to start the compressor");
-        for (name, kind, data, link) in entries {
-            encoder
-                .write_all(&raw_entry(name, *kind, data, link))
-                .expect("failed to write the raw tar entry");
+        let encoder = Encoder::new(file, 0).expect("failed to start the compressor");
+        let mut archive = Builder::new(encoder);
+
+        for &(name, kind, data, link) in entries {
+            let mut header = Header::new_gnu();
+            header.set_entry_type(kind);
+            header.set_size(u64::try_from(data.len()).expect("the entry fits in a tar header"));
+            header.set_mode(0o644);
+            if !link.is_empty() {
+                header
+                    .set_link_name(link)
+                    .expect("failed to set the link target");
+            }
+            // `Header::set_path` refuses `..` and absolute paths, so the test
+            // writes the raw name bytes to let the loader reject them.
+            let raw = header.as_old_mut();
+            raw.name[..name.len()].copy_from_slice(name.as_bytes());
+            header.set_cksum();
+            archive
+                .append(&header, data)
+                .expect("failed to append an archive entry");
         }
-        encoder
-            .write_all(&[0u8; 1024])
-            .expect("failed to write the tar end marker");
+
+        let encoder = archive.into_inner().expect("failed to finish the archive");
         encoder.finish().expect("failed to finish the compression");
 
         path
@@ -645,11 +626,10 @@ answer = "2.ans"
     #[tokio::test]
     async fn loads_a_problem_archive() {
         let dir = TempDir::new().unwrap();
-        let config = simple_config("", "");
         let archive = write_archive_files(
             &dir,
             &[
-                ("problem.toml", &config),
+                ("problem.toml", PROBLEM_SIMPLE),
                 ("1.in", ""),
                 ("1.ans", ""),
                 ("2.in", ""),
@@ -686,22 +666,27 @@ answer = "2.ans"
     #[tokio::test]
     async fn rejects_archive_paths_outside_the_root() {
         let dir = TempDir::new().unwrap();
-        let archive = write_raw_archive(&dir, &[("../escape", b'0', b"", "")]).await;
-        assert!(Problem::load(&archive).await.is_err());
+        let archive = write_raw_archive(&dir, &[("../escape", EntryType::Regular, b"", "")]).await;
+        assert_matches!(Problem::load(&archive).await, Err(_));
 
         let dir = TempDir::new().unwrap();
-        let archive = write_raw_archive(&dir, &[("/absolute", b'0', b"", "")]).await;
-        assert!(Problem::load(&archive).await.is_err());
+        let archive = write_raw_archive(&dir, &[("/absolute", EntryType::Regular, b"", "")]).await;
+        assert_matches!(Problem::load(&archive).await, Err(_));
 
         let dir = TempDir::new().unwrap();
-        let archive = write_raw_archive(&dir, &[("nested/../../escape", b'0', b"", "")]).await;
-        assert!(Problem::load(&archive).await.is_err());
+        let archive = write_raw_archive(
+            &dir,
+            &[("nested/../../escape", EntryType::Regular, b"", "")],
+        )
+        .await;
+        assert_matches!(Problem::load(&archive).await, Err(_));
     }
 
     #[tokio::test]
     async fn rejects_archive_links_and_special_members() {
         let dir = TempDir::new().unwrap();
-        let archive = write_raw_archive(&dir, &[("link", b'2', b"", "problem.toml")]).await;
+        let archive =
+            write_raw_archive(&dir, &[("link", EntryType::Symlink, b"", "problem.toml")]).await;
         let error = Problem::load(&archive)
             .await
             .expect_err("a symbolic link was extracted");
@@ -712,7 +697,8 @@ answer = "2.ans"
         );
 
         let dir = TempDir::new().unwrap();
-        let archive = write_raw_archive(&dir, &[("hard", b'1', b"", "problem.toml")]).await;
+        let archive =
+            write_raw_archive(&dir, &[("hard", EntryType::Link, b"", "problem.toml")]).await;
         let error = Problem::load(&archive)
             .await
             .expect_err("a hard link was extracted");
@@ -723,7 +709,7 @@ answer = "2.ans"
         );
 
         let dir = TempDir::new().unwrap();
-        let archive = write_raw_archive(&dir, &[("fifo", b'6', b"", "")]).await;
+        let archive = write_raw_archive(&dir, &[("fifo", EntryType::Fifo, b"", "")]).await;
         let error = Problem::load(&archive)
             .await
             .expect_err("a special member was extracted");
@@ -737,13 +723,17 @@ answer = "2.ans"
     #[tokio::test]
     async fn rejects_duplicate_members() {
         let dir = TempDir::new().unwrap();
-        let config = simple_config("", "");
         let archive = write_raw_archive(
             &dir,
             &[
-                ("problem.toml", b'0', config.as_bytes(), ""),
-                ("1.in", b'0', b"", ""),
-                ("1.in", b'0', b"", ""),
+                (
+                    "problem.toml",
+                    EntryType::Regular,
+                    PROBLEM_SIMPLE.as_bytes(),
+                    "",
+                ),
+                ("1.in", EntryType::Regular, b"", ""),
+                ("1.in", EntryType::Regular, b"", ""),
             ],
         )
         .await;
@@ -759,7 +749,7 @@ answer = "2.ans"
     #[tokio::test]
     async fn loads_simple_cases_and_divides_the_total_score() {
         let dir = TempDir::new().unwrap();
-        write_config(&dir, &simple_config("", "")).await;
+        write_config(&dir, PROBLEM_SIMPLE).await;
         for name in ["1.in", "1.ans", "2.in", "2.ans"] {
             touch(&dir, name).await;
         }
@@ -784,37 +774,7 @@ answer = "2.ans"
     #[tokio::test]
     async fn loads_subtasks_with_their_own_scores() {
         let dir = TempDir::new().unwrap();
-        write_config(
-            &dir,
-            r#"
-score = 100
-
-[judge]
-judgeType = "classic"
-
-[resourceLimits]
-time = 1000
-            memory = 256
-
-[task]
-taskType = "subtask"
-
-[[task.subtasks]]
-score = 40
-
-[[task.subtasks.cases]]
-input = "1.in"
-answer = "1.ans"
-
-[[task.subtasks]]
-score = 60
-
-[[task.subtasks.cases]]
-input = "2.in"
-answer = "2.ans"
-"#,
-        )
-        .await;
+        write_config(&dir, PROBLEM_SUBTASK_SCORES).await;
         for name in ["1.in", "1.ans", "2.in", "2.ans"] {
             touch(&dir, name).await;
         }
@@ -832,7 +792,7 @@ answer = "2.ans"
     #[tokio::test]
     async fn rejects_a_missing_case_file() {
         let dir = TempDir::new().unwrap();
-        write_config(&dir, &simple_config("", "")).await;
+        write_config(&dir, PROBLEM_SIMPLE).await;
         touch(&dir, "1.ans").await;
         touch(&dir, "2.in").await;
         touch(&dir, "2.ans").await;
@@ -849,7 +809,7 @@ answer = "2.ans"
     #[tokio::test]
     async fn rejects_scores_that_do_not_add_up() {
         let dir = TempDir::new().unwrap();
-        write_config(&dir, &simple_config("score = 40", "score = 50")).await;
+        write_config(&dir, PROBLEM_SCORES_MISMATCH).await;
         for name in ["1.in", "1.ans", "2.in", "2.ans"] {
             touch(&dir, name).await;
         }
@@ -866,7 +826,7 @@ answer = "2.ans"
     #[tokio::test]
     async fn rejects_a_mix_of_named_and_unnamed_case_scores() {
         let dir = TempDir::new().unwrap();
-        write_config(&dir, &simple_config("score = 50", "")).await;
+        write_config(&dir, PROBLEM_MIXED_SCORES).await;
         for name in ["1.in", "1.ans", "2.in", "2.ans"] {
             touch(&dir, name).await;
         }
@@ -881,31 +841,7 @@ answer = "2.ans"
     #[tokio::test]
     async fn rejects_a_case_score_inside_a_subtask() {
         let dir = TempDir::new().unwrap();
-        write_config(
-            &dir,
-            r#"
-score = 100
-
-[judge]
-judgeType = "classic"
-
-[resourceLimits]
-time = 1000
-memory = 256
-
-[task]
-taskType = "subtask"
-
-[[task.subtasks]]
-score = 100
-
-[[task.subtasks.cases]]
-input = "1.in"
-answer = "1.ans"
-score = 10
-"#,
-        )
-        .await;
+        write_config(&dir, PROBLEM_SUBTASK_CASE_SCORE).await;
         touch(&dir, "1.in").await;
         touch(&dir, "1.ans").await;
 
@@ -921,62 +857,21 @@ score = 10
     #[tokio::test]
     async fn zero_limits_mean_unlimited() {
         let dir = TempDir::new().unwrap();
-        write_config(
-            &dir,
-            r#"
-score = 100
-
-[judge]
-judgeType = "classic"
-
-[resourceLimits]
-time = 0
-memory = 0
-
-[task]
-taskType = "simple"
-
-[[task.cases]]
-input = "1.in"
-answer = "1.ans"
-"#,
-        )
-        .await;
+        write_config(&dir, PROBLEM_UNLIMITED).await;
         touch(&dir, "1.in").await;
         touch(&dir, "1.ans").await;
 
         let problem = problem(&dir).await;
 
-        assert!(problem.limits().time.is_none());
-        assert!(problem.limits().elapsed.is_none());
-        assert!(problem.limits().memory.is_none());
+        assert_matches!(problem.limits().time, None);
+        assert_matches!(problem.limits().elapsed, None);
+        assert_matches!(problem.limits().memory, None);
     }
 
     #[tokio::test]
     async fn rejects_a_missing_checker() {
         let dir = TempDir::new().unwrap();
-        write_config(
-            &dir,
-            r#"
-score = 100
-
-[judge]
-judgeType = "special-judge"
-checker = "checker"
-
-[resourceLimits]
-time = 1000
-memory = 256
-
-[task]
-taskType = "simple"
-
-[[task.cases]]
-input = "1.in"
-answer = "1.ans"
-"#,
-        )
-        .await;
+        write_config(&dir, PROBLEM_MISSING_CHECKER).await;
         touch(&dir, "1.in").await;
         touch(&dir, "1.ans").await;
 
