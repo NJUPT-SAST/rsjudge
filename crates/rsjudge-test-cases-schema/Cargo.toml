@@ -15,6 +15,6 @@ description = "The problem package format and the problem.toml configuration sch
 serde.workspace = true
 
 [dev-dependencies]
-serde_json = "1.0.157"
+serde_json = "1.0.158"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "fs"] }
 toml = "1.2.3"
